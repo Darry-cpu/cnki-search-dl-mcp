@@ -1,0 +1,145 @@
+"""Unified CNKI service combining search, metadata, anti-deadlock login, PDF download, and diagnostics."""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from typing import Any
+
+from cnki_mcp.core import auth
+from cnki_mcp.core.browser_worker import BrowserWorker
+from cnki_mcp.server.search_cache import SearchResultCache
+from cnki_mcp.server.tool_registry import McpToolService
+
+from .downloader import ensure_browser_path
+from .preflight import run_diagnostics
+from .runtime import DesktopAwareRuntime, ensure_cnki_default_profile, restore_browser_window
+
+DOWNLOAD_TIMEOUT_SECONDS = 3600
+
+
+class UnifiedCnkiService(McpToolService):
+    """McpToolService with desktop-browser fallback, anti-deadlock login, and integrated PDF download."""
+
+    def __init__(
+        self,
+        *,
+        worker: BrowserWorker | None = None,
+        cache: SearchResultCache | None = None,
+    ) -> None:
+        ensure_cnki_default_profile()
+        resolved_worker = (
+            worker
+            if worker is not None
+            else BrowserWorker(runtime_factory=DesktopAwareRuntime)
+        )
+        super().__init__(worker=resolved_worker, cache=cache)
+
+    def login(self, profile: str | None = None) -> dict[str, Any]:
+        """Log in or select a profile and start its persistent browser without headless lock contention."""
+        ensure_cnki_default_profile()
+        resolved_profile = auth.require_profile(profile)
+        if self.worker.is_running and self.worker.current_profile == resolved_profile:
+            return {"success": True, "profile": resolved_profile}
+
+        # Skip upstream auth.ensure_login() which spawns a separate headless persistent context
+        # against the same profile directory and can deadlock on Chromium's singleton lockfile.
+        self.worker.start(profile=resolved_profile)
+        self.worker.call(
+            lambda page: page.goto(
+                "https://www.cnki.net/",
+                wait_until="domcontentloaded",
+                timeout=30 * 1000,
+            )
+        )
+        self.worker.call(lambda page: page.bring_to_front())
+        restore_browser_window()
+        return {"success": True, "profile": resolved_profile}
+
+    def download_papers(
+        self,
+        urls: list[str],
+        out_dir: str | None = None,
+        browser: str | None = None,
+        delay: float = 4.0,
+        open_in_desktop_on_block: bool = True,
+        auto_release_lock: bool = True,
+    ) -> str:
+        """Download CNKI article PDFs with automatic profile-lock release and multi-browser fallback.
+
+        Args:
+            urls: List of official CNKI article abstract URLs (kns.cnki.net / *.cnki.net).
+            out_dir: Output directory for PDFs (defaults to ~/Downloads/知网文献).
+            browser: Preferred browser (auto / msedge / chrome / playwright / system).
+            delay: Delay in seconds between downloads (default 4.0).
+            open_in_desktop_on_block: Open blocked URLs in the user's desktop browser if automation hits captcha.
+            auto_release_lock: Automatically close the active search browser before downloading so the
+                downloader inherits full institutional cookies without manual logout.
+        """
+        if not urls:
+            return "请提供至少一个知网文章摘要页 URL。"
+
+        released_note = ""
+        if auto_release_lock and self.worker.is_running:
+            self.logout()
+            released_note = "[已自动关闭检索浏览器并释放档案锁，下载器将直接复用机构登录态]\n"
+
+        effective_browser = (
+            browser
+            or os.environ.get("CNKI_DL_BROWSER")
+            or os.environ.get("CNKI_BROWSER_CHANNEL")
+            or "auto"
+        ).strip()
+
+        cmd = [
+            sys.executable,
+            "-m",
+            "cnki_search_dl_mcp.downloader",
+            *urls,
+            "--browser",
+            effective_browser,
+            "--delay",
+            str(delay),
+        ]
+        if out_dir:
+            cmd += ["--out", out_dir]
+        if open_in_desktop_on_block:
+            cmd += ["--open-in-desktop"]
+
+        env = os.environ.copy()
+        browser_dir = ensure_browser_path()
+        if browser_dir is not None:
+            env["PLAYWRIGHT_BROWSERS_PATH"] = str(browser_dir)
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+        env.setdefault("PYTHONUTF8", "1")
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=DOWNLOAD_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            return (
+                f"{released_note}下载超时（超过 {DOWNLOAD_TIMEOUT_SECONDS} 秒），"
+                "请减少单批数量或改用命令行 `cnki-search-dl-mcp download --file urls.txt`。"
+            )
+
+        report = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        if proc.returncode == 0:
+            prefix = "全部下载成功。"
+        elif proc.returncode == 1:
+            prefix = "部分下载成功（其余已按风控回退策略处理）。"
+        else:
+            prefix = "下载未自动完成（若已转交桌面浏览器，请完成验证后归入目标目录）。"
+        body = f"{prefix}\n{report}" if report else prefix
+        return f"{released_note}{body}"
+
+    def check_status(self, fix: bool = False) -> str:
+        """Check CNKI profile, cookies, lockfile, browser channels, and orphan processes."""
+        _, report = run_diagnostics(fix=fix, current_pid=os.getpid())
+        return report

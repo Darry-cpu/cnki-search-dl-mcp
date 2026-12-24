@@ -1,0 +1,58 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cnki-search-dl-mcp"
+version = "0.1.0"
+description = "Unified standalone MCP server & CLI for CNKI academic search and multi-browser PDF downloading"
+readme = "README.md"
+license = { text = "GPL-3.0-or-later" }
+requires-python = ">=3.11"
+keywords = ["cnki", "mcp", "academic", "pdf", "downloader", "search", "playwright"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+    "cnki-mcp>=0.2.0",
+    "mcp[cli]>=1.28.1,<2.0",
+    "playwright>=1.40.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.12.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Darry-cpu/cnki-search-dl-mcp"
+Repository = "https://github.com/Darry-cpu/cnki-search-dl-mcp"
+Issues = "https://github.com/Darry-cpu/cnki-search-dl-mcp/issues"
+
+[project.scripts]
+cnki-search-dl-mcp = "cnki_search_dl_mcp.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cnki_search_dl_mcp"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "UP"]
+ignore = ["E501"]
