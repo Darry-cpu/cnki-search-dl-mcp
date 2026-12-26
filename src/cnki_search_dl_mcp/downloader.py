@@ -119,7 +119,7 @@ def _expected_chromium_revision() -> str | None:
 
 
 def ensure_browser_path() -> Path | None:
-    """回填 PLAYWRIGHT_BROWSERS_PATH：优先精确匹配当前 playwright 期望的 chromium-<rev> 目录。"""
+    """回填 PLAYWRIGHT_BROWSERS_PATH：精确匹配当前 playwright 期望的 chromium-<rev> 目录。"""
     expected_rev = _expected_chromium_revision()
     expected_dir_name = f"chromium-{expected_rev}" if expected_rev else None
 
@@ -138,6 +138,9 @@ def ensure_browser_path() -> Path | None:
                     return base
             except OSError:
                 continue
+        # 当前已安装的 Playwright 明确要求 chromium-<rev> 但本机无该版本时，返回 None，
+        # 避免误判 Playwright 内置可用而空耗一次启动报错，直接走桌面 Edge / Chrome。
+        return None
 
     for base in cands:
         try:

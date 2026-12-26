@@ -104,3 +104,20 @@ def test_multi_engine_retry_preserves_permanent_failures(tmp_path: Path, monkeyp
 
     # u2 succeeded, u1 permanently failed -> partial success (rc=1), NOT 0!
     assert rc == 1
+
+
+def test_ensure_browser_path_returns_none_on_revision_mismatch(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
+    (tmp_path / "chromium-1259").mkdir()
+    with (
+        patch("cnki_search_dl_mcp.downloader._expected_chromium_revision", return_value="1260"),
+        patch("cnki_search_dl_mcp.downloader._browser_dir_candidates", return_value=[tmp_path]),
+    ):
+        assert dl.ensure_browser_path() is None
+
+    (tmp_path / "chromium-1260").mkdir()
+    with (
+        patch("cnki_search_dl_mcp.downloader._expected_chromium_revision", return_value="1260"),
+        patch("cnki_search_dl_mcp.downloader._browser_dir_candidates", return_value=[tmp_path]),
+    ):
+        assert dl.ensure_browser_path() == tmp_path

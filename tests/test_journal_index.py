@@ -1,9 +1,18 @@
 from __future__ import annotations
 
 from cnki_search_dl_mcp.journal_index import (
+    build_journal_search_url,
     is_valid_cnki_journal_url,
     parse_journal_detail_text,
 )
+
+
+def test_build_journal_search_url_detects_field_and_normalizes_title():
+    assert "field=ISSN" in build_journal_search_url("1671-7023")
+    assert "field=CN" in build_journal_search_url("42-1673/C")
+    url = build_journal_search_url("华中科技大学学报(社会科学版)")
+    assert url.startswith("https://navi.cnki.net/knavi/journals/search?")
+    assert "field=TI" in url
 
 
 def test_is_valid_cnki_journal_url_rejects_spoofed_hosts():

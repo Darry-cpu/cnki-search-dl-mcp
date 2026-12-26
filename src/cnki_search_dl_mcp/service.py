@@ -150,7 +150,11 @@ class UnifiedCnkiService(McpToolService):
 
         # Pass URLs via a temporary UTF-8 file to prevent CLI argument injection and Windows
         # command-line length overflow on large batches with long CNKI `v=` tokens.
+        # Redirect subprocess stdout/stderr to a regular temp file (and stdin to DEVNULL) so
+        # lingering browser helper processes on Windows can never hold open an anonymous pipe
+        # and stall subprocess.run() after downloader exits.
         tmp_urls_path: Path | None = None
+        tmp_log_path: Path | None = None
         try:
             with tempfile.NamedTemporaryFile(
                 mode="w",
@@ -161,6 +165,15 @@ class UnifiedCnkiService(McpToolService):
             ) as f:
                 f.write("\n".join(valid_urls) + "\n")
                 tmp_urls_path = Path(f.name)
+
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                prefix="cnki_dl_log_",
+                suffix=".txt",
+                delete=False,
+            ) as lf:
+                tmp_log_path = Path(lf.name)
 
             cmd = [
                 sys.executable,
@@ -192,23 +205,29 @@ class UnifiedCnkiService(McpToolService):
             env.setdefault("PYTHONUTF8", "1")
 
             try:
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    env=env,
-                    timeout=DOWNLOAD_TIMEOUT_SECONDS,
-                )
+                with tmp_log_path.open("w", encoding="utf-8", errors="replace") as log_handle:
+                    proc = subprocess.run(
+                        cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=log_handle,
+                        stderr=subprocess.STDOUT,
+                        env=env,
+                        timeout=DOWNLOAD_TIMEOUT_SECONDS,
+                    )
             except subprocess.TimeoutExpired:
                 return (
                     f"{released_note}下载超时（超过 {DOWNLOAD_TIMEOUT_SECONDS} 秒），"
                     "请减少单批数量或改用命令行 `cnki-search-dl-mcp download --file urls.txt`。"
                 )
+
+            report = tmp_log_path.read_text(encoding="utf-8", errors="replace").strip()
+            if not report:
+                report = ((getattr(proc, "stdout", None) or "") + (getattr(proc, "stderr", None) or "")).strip()
         finally:
             if tmp_urls_path is not None:
                 tmp_urls_path.unlink(missing_ok=True)
+            if tmp_log_path is not None:
+                tmp_log_path.unlink(missing_ok=True)
             # In HTTP/SSE mode there is no `login` tool, so restore the network browser lease.
             if was_network_session:
                 with self._network_lock:
@@ -221,7 +240,6 @@ class UnifiedCnkiService(McpToolService):
                 f"[已跳过 {len(rejected_urls)} 个非知网官方摘要页链接]\n"
             )
 
-        report = ((proc.stdout or "") + (proc.stderr or "")).strip()
         if proc.returncode == 0:
             prefix = "全部下载成功。"
         elif proc.returncode == 1:

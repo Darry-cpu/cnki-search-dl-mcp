@@ -14,7 +14,7 @@ description: 使用 cnki-search-dl-mcp 进行中国知网（CNKI）学术文献�
    - 若提示 `please call login before using browser tools`，仅调用一次 `login`。
    - 若连续两次超时，调用 `check-status(fix=true)` 清理孤儿浏览器或重复实例。
 3. **高级检索参数规范**：
-   - 使用 `advanced-search` 时，**优先传 `subject`（主题）而非 `keywords`**，命中更全且准确。
+   - 使用 `advanced-search` 时，**优先传 `subject`（主题）而非 `keywords`**；**不要在同一个字段里用空格拼多个词**（底层会拼成字面短语 `SU='词1 词2'`），多概念组合应分字段传入（如 `subject="行政犯"` + `abstract="轻罪"`）或改用 `easy-search`。
    - 按年份检索时，`year_from` 与 `year_to` 成对传入。
    - 筛选核心期刊可传 `source_types=["CSSCI", "北大核心"]`（或 `"CSCD"` / `"SCI"` / `"EI"`）。
 4. **查询期刊级别与影响因子**：

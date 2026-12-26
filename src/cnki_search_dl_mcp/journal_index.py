@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 from .downloader import has_visible_tencent_captcha
+
+JOURNAL_SEARCH_URL = "https://navi.cnki.net/knavi/journals/search"
 
 KNOWN_INDEX_TAGS = (
     "北大核心",
@@ -32,6 +35,31 @@ ISSN_RE = re.compile(r"^\d{4}-\d{3}[\dXx]$")
 CN_RE = re.compile(r"^\d{2}-\d{4}")
 
 
+def _norm_journal_name(value: str) -> str:
+    """Normalize punctuation and spaces (handles full-width vs half-width parentheses)."""
+    normalized = unicodedata.normalize("NFKC", value or "").casefold()
+    return "".join(
+        ch
+        for ch in normalized
+        if not ch.isspace() and not unicodedata.category(ch).startswith("P")
+    )
+
+
+def build_journal_search_url(query: str) -> str:
+    """Build the direct CNKI journal search URL for journal title, ISSN, or CN number."""
+    q = (query or "").strip()
+    if ISSN_RE.match(q):
+        field = "ISSN"
+        term = q.upper()
+    elif CN_RE.match(q):
+        field = "CN"
+        term = q.upper()
+    else:
+        field = "TI"
+        term = _norm_journal_name(q) or q
+    return f"{JOURNAL_SEARCH_URL}?{urlencode({'q': term, 'field': field})}"
+
+
 def is_valid_cnki_journal_url(url: str) -> bool:
     """Strictly verify that a URL belongs to CNKI's official journal detail host and path."""
     try:
@@ -56,7 +84,7 @@ def _extract_index_scope(body: str, *, name_cn: str = "", badge_text: str = "") 
     if m_header:
         scopes.append(m_header.group(1))
 
-    m_db = re.search(r"该刊被以下数据库收录[：:\s]*([\s\S]{0,600}?)(?=\n\s*\n|评价信息|出版信息|获奖情况|\Z)", body)
+    m_db = re.search(r"该刊被以下数据库收录[：:\s]*([\s\S]{0,800}?)(?=\n收起|\n论文\n|期刊荣誉|\Z)", body)
     if m_db:
         scopes.append(m_db.group(1))
 
@@ -111,6 +139,24 @@ def _extract_detail_page(page: Any) -> dict[str, Any]:
             "message": "知网正显示腾讯滑块验证码，请在浏览器窗口中手动完成验证后重试。",
         }
 
+    # Expand "更多介绍" so ISSN, CN, and full database-inclusion records become visible.
+    try:
+        clicked_more = page.evaluate(
+            """() => {
+                const btn = Array.from(document.querySelectorAll('a'))
+                    .find(a => (a.innerText || '').includes('更多介绍'));
+                if (btn) {
+                    btn.click();
+                    return true;
+                }
+                return false;
+            }"""
+        )
+        if clicked_more:
+            page.wait_for_timeout(600)
+    except Exception:  # noqa: BLE001
+        pass
+
     extracted: dict[str, str] = page.evaluate(
         """() => {
             const el = document.querySelector('h3.titbox, h3.titbox1');
@@ -151,56 +197,26 @@ def query_journal_index_on_page(page: Any, query: str) -> dict[str, Any]:
         page.wait_for_timeout(2000)
         return _extract_detail_page(page)
 
-    page.goto("https://navi.cnki.net/knavi", wait_until="domcontentloaded", timeout=30000)
-    page.wait_for_selector("input.researchbtn", timeout=15000)
-
-    if has_visible_tencent_captcha(page):
+    search_url = build_journal_search_url(q)
+    page.goto(search_url, wait_until="domcontentloaded", timeout=30000)
+    try:
+        page.wait_for_selector('a[href*="/knavi/detail"]', state="attached", timeout=15000)
+    except Exception:  # noqa: BLE001
+        if has_visible_tencent_captcha(page):
+            return {
+                "error": "captcha",
+                "message": "知网出版物检索页正显示腾讯滑块验证码，请在浏览器中手动完成验证后重试。",
+            }
         return {
-            "error": "captcha",
-            "message": "知网出版物检索页正显示腾讯滑块验证码，请在浏览器中手动完成验证后重试。",
+            "error": "not_found",
+            "query": q,
+            "message": f"未在知网出版物导航中找到匹配期刊：{q}",
         }
-
-    search_type = "ISSN" if ISSN_RE.match(q) else ("CN" if CN_RE.match(q) else "")
-    page.evaluate(
-        """([q, searchType]) => {
-            const select = document.querySelector('select');
-            if (select && searchType) {
-                select.value = searchType;
-                select.dispatchEvent(new Event('change', { bubbles: true }));
-            }
-            const input = document.querySelector('input[placeholder*="检索词"]');
-            if (input) {
-                input.value = q;
-                input.dispatchEvent(new Event('input', { bubbles: true }));
-            }
-            const btn = document.querySelector('input.researchbtn');
-            if (btn) btn.click();
-        }""",
-        [q, search_type],
-    )
-
-    page.wait_for_function(
-        "() => document.body && document.body.innerText.includes('条结果')",
-        timeout=15000,
-    )
-
-    # Filter to 期刊 tab when present
-    page.evaluate(
-        """() => {
-            for (const a of document.querySelectorAll('li a')) {
-                if ((a.innerText || '').trim() === '期刊') {
-                    a.click();
-                    break;
-                }
-            }
-        }"""
-    )
-    page.wait_for_timeout(1500)
 
     candidates: list[dict[str, str]] = page.evaluate(
         """() => {
             const out = [];
-            for (const link of document.querySelectorAll('a[href*="knavi/detail"]')) {
+            for (const link of document.querySelectorAll('a[href*="/knavi/detail"]')) {
                 const name = ((link.innerText || '').trim().split('\\n')[0] || '').trim();
                 if (name && name.length >= 2 && link.href) {
                     out.push({ name, url: link.href });
@@ -217,7 +233,8 @@ def query_journal_index_on_page(page: Any, query: str) -> dict[str, Any]:
             "message": f"未在知网出版物导航中找到匹配期刊：{q}",
         }
 
-    exact = next((c for c in candidates if c["name"] == q), None)
+    q_norm = _norm_journal_name(q)
+    exact = next((c for c in candidates if _norm_journal_name(c["name"]) == q_norm), None)
     picked = exact or candidates[0]
 
     if not is_valid_cnki_journal_url(picked["url"]):
