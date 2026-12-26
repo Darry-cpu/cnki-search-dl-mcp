@@ -15,9 +15,10 @@
    - 检索与元数据：`easy-search`、`advanced-search`、`get-info-from-url`、`get-info-by-detail`、`list-journal`、`search-issn`、`check-journal-index`（查北大核心/CSSCI/CSCD/SCI/EI 收录与复合/综合影响因子）。
    - 会话控制：`login`、`logout`。
    - 全文下载与体检：`download-papers`（支持 `pdf` / `caj` / `auto`）、`check-status`。
-2. **精确 DOM 判定，零误报**
-   - 腾讯滑块验证码可见性精准检测（`#tcaptcha_transform_dy` 且 `top >= 0`，排除隐藏预加载容器误报）。
-   - 明确区分「未登录（`.icon-notlogged`）」「滑块风控」「仅提供 CAJ 无 PDF」，不再盲目切换浏览器空转。
+2. **精准状态分类，零误报**
+   - 精准区分 `success`、`auth_required`（`.icon-notlogged` 未登录标记及 `fsso.cnki.net` / `login.cnki.net` / 高校 CARSI/SSO 认证跳转）、`captcha_blocked`（`#tcaptcha_transform_dy` 视口可见检测 + 可见验证文案）、`caj_only`（仅 CAJ 无 PDF）、`invalid_page`、`daily_limit_reached`；并对落地 PDF 做 `%PDF-` 文件头硬校验。
+   - 每次下载自动生成 `download_manifest.json` 结构化清单；若有失败项自动生成 `failed_urls.txt`，支持直接 `--file failed_urls.txt` 一键断点续下。
+   - 内置轻量本地日下载频次计数（默认仅在达 100 次时温和提醒，可选配置 `CNKI_DAILY_LIMIT` / `--daily-limit` 硬上限防止校园网出口触发知网风控）。
 3. **自动释放档案锁 & 可选 CDP 直连现有 Chrome**
    - 默认模式：调用 `download-papers` 时自动先安全关闭检索浏览器释放 `~/.cnki-mcp/profiles/default` 档案锁，让下载器直接继承完整机构 Cookies。
    - **可选 CDP 模式**：设置 `CNKI_CDP_URL=http://127.0.0.1:9222`（或传 `--cdp-url`），直接复用你日常已开启校园 VPN / 已登录知网的 Chrome 窗口，零锁冲突且退出时不会关闭你的浏览器。
@@ -143,8 +144,12 @@ cnki-search-dl-mcp login
 # 3. 命令行批量下载（大批量推荐，避免客户端超时）
 cnki-search-dl-mcp download --file urls.txt --out "./pdfs" --delay 4 --open-in-desktop
 
-# 支持 PDF / CAJ / auto（优先 PDF，无则回退 CAJ）及 CDP 直连
+# 支持 PDF / CAJ / auto（优先 PDF，无则回退 CAJ）、CDP 直连及断点续下
 cnki-search-dl-mcp download --file urls.txt --format auto --cdp-url http://127.0.0.1:9222
+cnki-search-dl-mcp download --file "./pdfs/failed_urls.txt" --out "./pdfs"
+
+# 可选单日硬上限（默认不限，仅达 100 次软提醒）
+cnki-search-dl-mcp download --file urls.txt --daily-limit 50
 
 # 查看本机探测到的 Playwright 与桌面浏览器
 cnki-search-dl-mcp download --list-browsers
@@ -165,6 +170,8 @@ cnki-search-dl-mcp doctor --fix
 | `CNKI_BROWSER_CHANNEL` | `auto` | 检索首选浏览器通道（`auto` / `msedge` / `chrome` / `playwright`） |
 | `CNKI_DL_BROWSER` | `auto` | 下载首选浏览器通道（`auto` / `msedge` / `chrome` / `playwright` / `system`） |
 | `CNKI_DL_OUT` | `~/Downloads/知网文献` | 默认 PDF/CAJ 下载保存目录 |
+| `CNKI_DAILY_WARN` | `100` | 本地单日下载尝试软提醒阈值（仅提醒不拦截） |
+| `CNKI_DAILY_LIMIT` | 未设置 | 可选：本地单日下载尝试硬上限（达到后返回 `daily_limit_reached` 并中止） |
 | `PLAYWRIGHT_BROWSERS_PATH` | 自动探测 | Playwright Chromium 浏览器目录 |
 
 ---
@@ -193,4 +200,5 @@ ruff check src tests
 
 - 知网检索底层引擎基于开源项目 [sepinetam/cnki-mcp](https://github.com/sepinetam/cnki-mcp)（GPL-3.0）。
 - 腾讯滑块验证码可见性检测、未登录态/下载按钮 DOM 选择器与期刊收录查询思路参考了开源项目 [cookjohn/cnki-skills](https://github.com/cookjohn/cnki-skills)（MIT）。
+- 知网可见验证文案判定、CARSI/SSO 认证跳转分类、下载清单与单日频次提醒护栏思路参考了开源项目 [deathcats4/instsci-workflow](https://github.com/deathcats4/instsci-workflow)（MIT）。
 - 本项目遵循 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 协议开源。请仅在拥有合法机构/个人访问权限的前提下，遵守中国知网服务条款合理使用。

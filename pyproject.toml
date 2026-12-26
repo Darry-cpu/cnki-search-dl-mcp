@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cnki-search-dl-mcp"
-version = "0.2.2"
+version = "0.3.0"
 description = "Unified standalone MCP server & CLI for CNKI academic search and multi-browser PDF downloading"
 readme = "README.md"
 license = { text = "GPL-3.0-or-later" }

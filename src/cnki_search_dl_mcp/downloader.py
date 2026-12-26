@@ -1,17 +1,19 @@
-"""知网论文 PDF/CAJ 下载工具（支持多浏览器风控回退、精确验证码/登录检测与可选 CDP 直连）。
+"""知网论文 PDF/CAJ 下载工具（多浏览器风控回退、精准状态分类、清单断点续下、可选 CDP 与日频提醒）。
 
 特性：
 1. 官方域名白名单校验：仅放行知网官方域名（kns.cnki.net 及 *.cnki.net）摘要页。
-2. 精确 DOM 判定：区分腾讯滑块验证码（#tcaptcha_transform_dy 可见判定）、未登录状态
-   （.downloadlink.icon-notlogged）、仅提供 CAJ 无 PDF 的文献以及假 PDF HTML 错误页。
-3. 不锁死 Playwright 内置 Chromium：自动探测本机桌面浏览器（Edge / Chrome / 自定义路径），
-   并支持可选 `--cdp-url`（或 CNKI_CDP_URL）直连用户已打开的 Chrome 调试会话。
-4. 风控分级回退：遇安全验证/频控自动切换桌面浏览器重试；仍受限时（--open-in-desktop）
-   交由本机日常桌面浏览器打开供人工完成验证与下载。
+2. 精准状态分类：区分 `success`、`auth_required`（含 CARSI/SSO/fsso 重定向与未登录标记）、
+   `captcha_blocked`（腾讯滑块可见性 + 可见验证文案）、`caj_only`、`invalid_page`、`daily_limit_reached`。
+3. 清单与断点续下：每次自动在保存目录写出 `download_manifest.json`，有未完成项时生成
+   `failed_urls.txt`，可直接 `--file failed_urls.txt` 续下。
+4. 轻量日频提醒：默认记录当日下载尝试并在达阈值时温和提醒；可选 `--daily-limit` / `CNKI_DAILY_LIMIT` 硬上限。
+5. 不锁死 Playwright 内置 Chromium：自动探测桌面 Edge/Chrome，并支持可选 `--cdp-url` 直连现有 Chrome。
 """
 from __future__ import annotations
 
 import argparse
+import datetime
+import json
 import os
 import re
 import shutil
@@ -21,10 +23,14 @@ import sys
 import tempfile
 import time
 import webbrowser
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
 from .paths import get_default_out_dir, get_profile_dir
+from .quota import check_and_record_attempt
+
+MANIFEST_SCHEMA = "cnki-search-dl.manifest.v1"
 
 PROFILE_FILES = [
     "Local State",
@@ -49,6 +55,16 @@ CAJ_SELECTORS = [
     "a:has-text('CAJ下载')",
 ]
 RISK_KEYWORDS = ("安全验证", "验证码", "滑块", "访问过于频繁", "操作过于频繁", "访问受限", "人机验证")
+VISIBLE_VERIFICATION_MARKERS = (
+    "请完成安全验证",
+    "拖动下方拼图完成验证",
+    "拖动滑块",
+    "访问过于频繁",
+    "操作过于频繁",
+    "人机验证",
+)
+AUTH_REDIRECT_HOSTS = ("fsso.cnki.net", "login.cnki.net", "passport.cnki.net", "carsi.edu.cn")
+AUTH_REDIRECT_PATH_HINTS = ("/idp/", "/sso/", "/cas/login", "/shibboleth", "/oauth/authorize", "/login/login")
 
 
 class RiskControlError(RuntimeError):
@@ -56,7 +72,27 @@ class RiskControlError(RuntimeError):
 
 
 class NotLoggedInError(RuntimeError):
-    """检测到页面明确提示未登录时抛出，直接提示用户登录而非盲目切换浏览器。"""
+    """检测到未登录标记或 CARSI/SSO 认证跳转时抛出，直接提示登录而非切浏览器空转。"""
+
+
+class CajOnlyError(RuntimeError):
+    """文献在知网仅提供 CAJ 格式而无 PDF 下载按钮时抛出。"""
+
+
+@dataclass
+class DownloadRecord:
+    url: str
+    status: str
+    path: str = ""
+    size_bytes: int = 0
+    engine: str = ""
+    error: str = ""
+    retryable: bool = False
+
+    def to_manifest_item(self) -> dict[str, object]:
+        data = asdict(self)
+        data.pop("retryable", None)
+        return data
 
 
 def get_mcp_profile(profile_name: str | None = None) -> Path:
@@ -78,6 +114,21 @@ def is_valid_cnki_url(url: str) -> bool:
         return False
     path_and_query = f"{parsed.path}?{parsed.query}" if parsed.query else parsed.path
     return bool(ABSTRACT_RE.search(path_and_query))
+
+
+def is_auth_redirect_url(url: str) -> bool:
+    """判断页面是否被重定向到知网登录页、fsso 或高校 CARSI/SSO 统一身份认证页。"""
+    try:
+        parsed = urlparse((url or "").strip())
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    path = (parsed.path or "").lower()
+    if any(host == h or host.endswith(f".{h}") for h in AUTH_REDIRECT_HOSTS):
+        return True
+    if any(hint in path for hint in AUTH_REDIRECT_PATH_HINTS):
+        return True
+    return False
 
 
 def _browser_dir_candidates() -> list[Path]:
@@ -102,8 +153,6 @@ def _browser_dir_candidates() -> list[Path]:
 def _expected_chromium_revision() -> str | None:
     """从当前已安装的 playwright 包内读取 browsers.json，获取其精确期望的 chromium 版本号。"""
     try:
-        import json
-
         import playwright
 
         pw_root = Path(playwright.__file__).resolve().parent
@@ -138,8 +187,6 @@ def ensure_browser_path() -> Path | None:
                     return base
             except OSError:
                 continue
-        # 当前已安装的 Playwright 明确要求 chromium-<rev> 但本机无该版本时，返回 None，
-        # 避免误判 Playwright 内置可用而空耗一次启动报错，直接走桌面 Edge / Chrome。
         return None
 
     for base in cands:
@@ -251,10 +298,7 @@ def build_browser_plan(
     has_playwright_chromium: bool = True,
     cdp_url: str | None = None,
 ) -> list[dict]:
-    """构建有序浏览器尝试链：支持 CDP 直连，不锁死 Playwright 内置浏览器，遇风控依次切换桌面浏览器。
-
-    每项为 {"name": 显示名, "kind": "cdp"|"playwright"|"channel"|"exe"|"system", "value": ...}。
-    """
+    """构建有序浏览器尝试链：支持 CDP 直连，不锁死 Playwright 内置浏览器，遇风控依次切换桌面浏览器。"""
     if cdp_url:
         return [{"name": f"CDP 现有浏览器({cdp_url})", "kind": "cdp", "value": cdp_url}]
 
@@ -441,6 +485,20 @@ def has_visible_tencent_captcha(page) -> bool:
         return False
 
 
+def has_visible_verification_text(page) -> bool:
+    """仅检测实际可见的验证/频控文案，避免被知网页面中隐藏的验证码 DOM 模板误报。"""
+    for marker in VISIBLE_VERIFICATION_MARKERS:
+        try:
+            matches = page.get_by_text(marker, exact=False)
+            count = min(matches.count(), 5)
+            for idx in range(count):
+                if matches.nth(idx).is_visible():
+                    return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
+
+
 def is_not_logged_in(page) -> bool:
     """检测知网详情页是否明确标注未登录状态。"""
     try:
@@ -472,23 +530,20 @@ def download_one(page, url: str, out_dir: Path, *, file_format: str = "pdf") -> 
     page.goto(url, wait_until="domcontentloaded", timeout=60000)
     page.wait_for_timeout(2500)
 
-    if has_visible_tencent_captcha(page):
-        raise RiskControlError("页面正显示知网腾讯滑块验证码（#tcaptcha_transform_dy 可见）")
+    current_url = str(getattr(page, "url", "") or "")
+    if is_auth_redirect_url(current_url):
+        raise NotLoggedInError(
+            f"页面已跳转至登录/CARSI/SSO 认证页（{current_url.split('?')[0]}），请先完成机构登录。"
+        )
+
+    if has_visible_tencent_captcha(page) or has_visible_verification_text(page):
+        raise RiskControlError("页面正显示知网可见安全验证或腾讯滑块验证码")
 
     title = page.title() or ""
     if any(k in title for k in RISK_KEYWORDS):
         raise RiskControlError(f"页面命中知网风控/安全验证（标题：{title}）")
     if not title or "404" in title or "Error" in title:
         raise RuntimeError(f"摘要页打开异常（标题：{title or '空白'}）")
-
-    try:
-        body_head = (page.locator("body").inner_text(timeout=3000) or "")[:800]
-        if any(k in body_head for k in ("安全验证", "请完成安全验证", "访问过于频繁", "拖动滑块")):
-            raise RiskControlError("页面正文检测到知网安全验证/频控拦截")
-    except RiskControlError:
-        raise
-    except Exception:  # noqa: BLE001
-        pass
 
     if is_not_logged_in(page):
         raise NotLoggedInError(
@@ -504,7 +559,7 @@ def download_one(page, url: str, out_dir: Path, *, file_format: str = "pdf") -> 
         tagged_selectors = [(s, ".pdf") for s in PDF_SELECTORS]
 
     if fmt == "pdf" and not _has_any_selector(page, PDF_SELECTORS) and _has_any_selector(page, CAJ_SELECTORS):
-        raise RuntimeError("该文献在知网仅提供 CAJ 格式，无 PDF 下载按钮（可传 --format caj 或 file_format='caj' 下载 CAJ）")
+        raise CajOnlyError("该文献在知网仅提供 CAJ 格式，无 PDF 下载按钮（可传 --format caj 或 file_format='caj' 下载 CAJ）")
 
     last_err: Exception | None = None
     for sel, default_ext in tagged_selectors:
@@ -530,15 +585,68 @@ def download_one(page, url: str, out_dir: Path, *, file_format: str = "pdf") -> 
             raise
         except PwTimeout as e:
             last_err = e
+            post_url = str(getattr(page, "url", "") or "")
+            if is_auth_redirect_url(post_url):
+                raise NotLoggedInError(
+                    f"点击下载后跳转至登录/CARSI 认证页（{post_url.split('?')[0]}），请先完成机构登录。"
+                ) from e
         except Exception as e:  # noqa: BLE001
             last_err = e
 
-    if has_visible_tencent_captcha(page):
-        raise RiskControlError("点击下载后触发知网腾讯滑块验证码")
+    if is_auth_redirect_url(str(getattr(page, "url", "") or "")):
+        raise NotLoggedInError("点击下载后跳转至认证登录页，请先完成机构登录。")
+    if has_visible_tencent_captcha(page) or has_visible_verification_text(page):
+        raise RiskControlError("点击下载后触发知网可见安全验证/滑块验证码")
 
     raise RiskControlError(
         f"未触发 {fmt.upper()} 下载（可能遭遇风控拦截、权限不足或该文献无对应格式；最后错误：{last_err}）"
     )
+
+
+def write_download_manifest(
+    out_dir: Path,
+    records: list[DownloadRecord],
+    *,
+    file_format: str,
+    browser_chain: list[str],
+) -> tuple[Path, Path | None]:
+    """Write `download_manifest.json` and (when any failed) `failed_urls.txt` for one-step resume."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    status_counts: dict[str, int] = {}
+    for rec in records:
+        status_counts[rec.status] = status_counts.get(rec.status, 0) + 1
+
+    succeeded = status_counts.get("success", 0)
+    failed_records = [r for r in records if r.status != "success"]
+    manifest = {
+        "schema": MANIFEST_SCHEMA,
+        "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "out_dir": str(out_dir),
+        "file_format": file_format,
+        "browser_chain": browser_chain,
+        "summary": {
+            "total": len(records),
+            "succeeded": succeeded,
+            "failed": len(failed_records),
+            "status_counts": status_counts,
+        },
+        "items": [r.to_manifest_item() for r in records],
+    }
+
+    manifest_path = out_dir / "download_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    failed_path = out_dir / "failed_urls.txt"
+    if failed_records:
+        lines = [
+            f"# 未自动完成链接（共 {len(failed_records)} 条，可直接运行 cnki-search-dl-mcp download --file failed_urls.txt 续下）",
+            *[r.url for r in failed_records],
+        ]
+        failed_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return manifest_path, failed_path
+
+    failed_path.unlink(missing_ok=True)
+    return manifest_path, None
 
 
 def _download_urls_on_page(
@@ -548,27 +656,80 @@ def _download_urls_on_page(
     out_dir: Path,
     delay: float,
     file_format: str,
-) -> tuple[list[tuple[str, Path]], list[tuple[str, str, bool]]]:
-    succeeded: list[tuple[str, Path]] = []
-    failed: list[tuple[str, str, bool]] = []
+    *,
+    daily_limit: int | None = None,
+    disable_daily_limit: bool = False,
+    warned_state: dict[str, bool] | None = None,
+) -> list[DownloadRecord]:
+    records: list[DownloadRecord] = []
+    warned = warned_state if warned_state is not None else {"printed": False}
+
     for i, url in enumerate(urls, 1):
+        quota = check_and_record_attempt(
+            daily_limit=daily_limit,
+            disable_limit=disable_daily_limit,
+        )
+        if quota.warning_reached and not warned["printed"]:
+            print(
+                f"  [日频提醒] 今日本地累计知网下载尝试已达 {quota.used} 次"
+                f"（提醒阈值 {quota.warning_threshold}），请注意控制频率以防触发高校出口 IP 或账号限制。",
+                file=sys.stderr,
+                flush=True,
+            )
+            warned["printed"] = True
+        if not quota.allowed:
+            print(f"  [日上限中止] {quota.reason}", file=sys.stderr, flush=True)
+            for rem_url in urls[i - 1 :]:
+                records.append(
+                    DownloadRecord(
+                        url=rem_url,
+                        status="daily_limit_reached",
+                        engine=engine_name,
+                        error=quota.reason,
+                        retryable=False,
+                    )
+                )
+            break
+
         print(f"  [{engine_name}] [{i}/{len(urls)}] 正在下载...", flush=True)
         try:
             out = download_one(page, url, out_dir, file_format=file_format)
-            print(f"    成功：{out}（{out.stat().st_size:,} 字节）", flush=True)
-            succeeded.append((url, out))
+            size = out.stat().st_size
+            print(f"    成功：{out}（{size:,} 字节）", flush=True)
+            records.append(
+                DownloadRecord(
+                    url=url,
+                    status="success",
+                    path=str(out),
+                    size_bytes=size,
+                    engine=engine_name,
+                )
+            )
         except NotLoggedInError as e:
-            print(f"    未登录：{e}", file=sys.stderr, flush=True)
-            failed.append((url, str(e), False))
+            print(f"    需登录(auth_required)：{e}", file=sys.stderr, flush=True)
+            records.append(
+                DownloadRecord(url=url, status="auth_required", engine=engine_name, error=str(e), retryable=False)
+            )
+        except CajOnlyError as e:
+            print(f"    仅CAJ(caj_only)：{e}", file=sys.stderr, flush=True)
+            records.append(
+                DownloadRecord(url=url, status="caj_only", engine=engine_name, error=str(e), retryable=False)
+            )
         except RiskControlError as e:
-            print(f"    风控/受限：{e}", file=sys.stderr, flush=True)
-            failed.append((url, str(e), True))
+            print(f"    风控/验证(captcha_blocked)：{e}", file=sys.stderr, flush=True)
+            records.append(
+                DownloadRecord(url=url, status="captcha_blocked", engine=engine_name, error=str(e), retryable=True)
+            )
         except Exception as e:  # noqa: BLE001
-            print(f"    失败：{e}", file=sys.stderr, flush=True)
-            failed.append((url, str(e), False))
+            err_str = str(e)
+            status = "invalid_page" if "摘要页打开异常" in err_str else "error"
+            print(f"    失败({status})：{err_str}", file=sys.stderr, flush=True)
+            records.append(
+                DownloadRecord(url=url, status=status, engine=engine_name, error=err_str, retryable=False)
+            )
         if i < len(urls):
             time.sleep(delay)
-    return succeeded, failed
+    return records
 
 
 def _try_download_batch_with_engine(
@@ -578,8 +739,12 @@ def _try_download_batch_with_engine(
     profile: Path,
     delay: float,
     file_format: str = "pdf",
-) -> tuple[list[tuple[str, Path]], list[tuple[str, str, bool]]]:
-    """用指定浏览器引擎尝试下载一组 URL，返回 (成功列表, 失败列表[(url, err, is_risk)])。"""
+    *,
+    daily_limit: int | None = None,
+    disable_daily_limit: bool = False,
+    warned_state: dict[str, bool] | None = None,
+) -> list[DownloadRecord]:
+    """用指定浏览器引擎尝试下载一组 URL，返回每条链接的结构化 DownloadRecord。"""
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as p:
@@ -593,7 +758,17 @@ def _try_download_batch_with_engine(
                 owns_ctx = True
             page = ctx.new_page()
             try:
-                return _download_urls_on_page(page, engine["name"], urls, out_dir, delay, file_format)
+                return _download_urls_on_page(
+                    page,
+                    engine["name"],
+                    urls,
+                    out_dir,
+                    delay,
+                    file_format,
+                    daily_limit=daily_limit,
+                    disable_daily_limit=disable_daily_limit,
+                    warned_state=warned_state,
+                )
             finally:
                 try:
                     if not page.is_closed():
@@ -619,7 +794,17 @@ def _try_download_batch_with_engine(
         ctx = p.chromium.launch_persistent_context(str(profile), **launch_kwargs)
         try:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            return _download_urls_on_page(page, engine["name"], urls, out_dir, delay, file_format)
+            return _download_urls_on_page(
+                page,
+                engine["name"],
+                urls,
+                out_dir,
+                delay,
+                file_format,
+                daily_limit=daily_limit,
+                disable_daily_limit=disable_daily_limit,
+                warned_state=warned_state,
+            )
         finally:
             try:
                 ctx.close()
@@ -630,10 +815,10 @@ def _try_download_batch_with_engine(
 def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog=prog,
-        description="知网论文 PDF/CAJ 下载（支持多桌面浏览器回退与 CDP 直连）",
+        description="知网论文 PDF/CAJ 下载（多浏览器风控回退、清单断点续下、可选 CDP 与日频提醒）",
     )
     parser.add_argument("urls", nargs="*", help="文章摘要页 URL")
-    parser.add_argument("--file", "-f", help="包含 URL 的文本文件，每行一个")
+    parser.add_argument("--file", "-f", help="包含 URL 的文本文件，每行一个（可直接传 failed_urls.txt 续下）")
     parser.add_argument(
         "--out",
         "-o",
@@ -659,6 +844,17 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
         "--cdp-url",
         default=os.environ.get("CNKI_CDP_URL"),
         help="可选：通过 CDP 直连已启动调试端口的现有浏览器（如 http://127.0.0.1:9222）",
+    )
+    parser.add_argument(
+        "--daily-limit",
+        type=int,
+        default=None,
+        help="可选：本地单日下载尝试硬上限（默认不限，仅达 100 次软提醒；也可设环境变量 CNKI_DAILY_LIMIT）",
+    )
+    parser.add_argument(
+        "--no-daily-limit",
+        action="store_true",
+        help="临时关闭单日硬上限（仍保留本地计数与软提醒）",
     )
     parser.add_argument(
         "--no-fallback",
@@ -736,7 +932,8 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
             return 1
         return 3
 
-    print("本次浏览器尝试链：" + " → ".join(e["name"] for e in plan), flush=True)
+    chain_names = [e["name"] for e in plan]
+    print("本次浏览器尝试链：" + " → ".join(chain_names), flush=True)
 
     mcp_profile = get_mcp_profile(args.profile)
     use_temp_profile = False
@@ -758,9 +955,10 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
         print(f"直接使用原档案：{profile}", flush=True)
 
     pending = list(urls)
-    all_ok: list[tuple[str, Path]] = []
-    permanent_failures: list[tuple[str, str, bool]] = []
-    retryable_failures: list[tuple[str, str, bool]] = []
+    succeeded_records: list[DownloadRecord] = []
+    permanent_failures: list[DownloadRecord] = []
+    retryable_failures: list[DownloadRecord] = []
+    warned_state = {"printed": False}
 
     try:
         for idx, engine in enumerate(plan):
@@ -772,27 +970,46 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
                     flush=True,
                 )
             try:
-                ok_batch, fail_batch = _try_download_batch_with_engine(
+                batch_records = _try_download_batch_with_engine(
                     engine=engine,
                     urls=pending,
                     out_dir=out_dir,
                     profile=profile,
                     delay=args.delay,
                     file_format=args.format,
+                    daily_limit=args.daily_limit,
+                    disable_daily_limit=args.no_daily_limit,
+                    warned_state=warned_state,
                 )
-                all_ok.extend(ok_batch)
-                permanent_failures.extend(item for item in fail_batch if not item[2])
-                retryable_failures = [item for item in fail_batch if item[2]]
-                pending = [u for u, _, _ in retryable_failures]
+                succeeded_records.extend(r for r in batch_records if r.status == "success")
+                permanent_failures.extend(r for r in batch_records if r.status != "success" and not r.retryable)
+                retryable_failures = [r for r in batch_records if r.status != "success" and r.retryable]
+                pending = [r.url for r in retryable_failures]
             except Exception as exc:  # noqa: BLE001
                 print(f"  引擎【{engine['name']}】启动或运行异常：{exc}", file=sys.stderr, flush=True)
-                retryable_failures = [(u, str(exc), True) for u in pending]
+                retryable_failures = [
+                    DownloadRecord(
+                        url=u,
+                        status="error",
+                        engine=engine["name"],
+                        error=str(exc),
+                        retryable=True,
+                    )
+                    for u in pending
+                ]
     finally:
         if use_temp_profile:
             shutil.rmtree(profile, ignore_errors=True)
 
-    all_failures = permanent_failures + retryable_failures
-    risk_remaining = [u for u, _, _ in retryable_failures]
+    all_records = succeeded_records + permanent_failures + retryable_failures
+    manifest_path, failed_path = write_download_manifest(
+        out_dir,
+        all_records,
+        file_format=args.format,
+        browser_chain=chain_names,
+    )
+
+    risk_remaining = [r.url for r in retryable_failures]
     if risk_remaining and args.open_in_desktop:
         used = open_urls_in_desktop_browser(
             risk_remaining, desktop_browsers=desktop_browsers, preferred=args.browser
@@ -803,11 +1020,15 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
             flush=True,
         )
 
+    all_failures = permanent_failures + retryable_failures
     unresolved_count = len(all_failures)
-    print(f"\n完成：自动下载成功 {len(all_ok)} 篇，未自动完成 {unresolved_count} 篇，保存位置：{out_dir}")
-    for u, err, _ in all_failures:
-        print(f"  未完成URL: {u} | 原因: {err}", file=sys.stderr)
-    return 0 if all_ok and unresolved_count == 0 else (1 if all_ok else 3)
+    print(f"\n完成：自动下载成功 {len(succeeded_records)} 篇，未自动完成 {unresolved_count} 篇，保存位置：{out_dir}")
+    print(f"下载清单：{manifest_path}")
+    if failed_path is not None:
+        print(f"失败续下列表：{failed_path}（可直接运行 `cnki-search-dl-mcp download --file \"{failed_path}\" --out \"{out_dir}\"` 断点续下）")
+    for rec in all_failures:
+        print(f"  未完成URL [{rec.status}]: {rec.url} | 原因: {rec.error}", file=sys.stderr)
+    return 0 if succeeded_records and unresolved_count == 0 else (1 if succeeded_records else 3)
 
 
 if __name__ == "__main__":

@@ -84,15 +84,22 @@ def test_multi_engine_retry_preserves_permanent_failures(tmp_path: Path, monkeyp
     out_dir = tmp_path / "out"
     saved_pdf = out_dir / "ok.pdf"
 
-    def fake_try(engine, urls, out_dir, profile, delay, file_format="pdf"):
+    def fake_try(engine, urls, out_dir, profile, delay, file_format="pdf", **kwargs):
         if engine["kind"] == "playwright":
-            return [], [
-                (u1, "仅提供 CAJ", False),
-                (u2, "命中风控", True),
+            return [
+                dl.DownloadRecord(url=u1, status="caj_only", engine=engine["name"], error="仅提供 CAJ", retryable=False),
+                dl.DownloadRecord(url=u2, status="captcha_blocked", engine=engine["name"], error="命中风控", retryable=True),
             ]
-        # Second engine succeeds for u2
         saved_pdf.write_bytes(b"%PDF-1.7\nok")
-        return [(u2, saved_pdf)], []
+        return [
+            dl.DownloadRecord(
+                url=u2,
+                status="success",
+                path=str(saved_pdf),
+                size_bytes=saved_pdf.stat().st_size,
+                engine=engine["name"],
+            )
+        ]
 
     with (
         patch("cnki_search_dl_mcp.downloader.detect_desktop_browsers", return_value={"msedge": Path("/edge")}),
@@ -102,8 +109,11 @@ def test_multi_engine_retry_preserves_permanent_failures(tmp_path: Path, monkeyp
     ):
         rc = dl.main([u1, u2, "--out", str(out_dir), "--delay", "0"])
 
-    # u2 succeeded, u1 permanently failed -> partial success (rc=1), NOT 0!
+    # u2 succeeded, u1 permanently failed -> partial success (rc=1), manifest + failed_urls.txt written!
     assert rc == 1
+    assert (out_dir / "download_manifest.json").is_file()
+    failed_txt = (out_dir / "failed_urls.txt").read_text(encoding="utf-8")
+    assert u1 in failed_txt and u2 not in failed_txt
 
 
 def test_ensure_browser_path_returns_none_on_revision_mismatch(tmp_path: Path, monkeypatch):

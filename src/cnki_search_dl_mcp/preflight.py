@@ -15,6 +15,7 @@ from typing import Any
 
 from .downloader import detect_desktop_browsers, ensure_browser_path
 from .paths import get_cnki_home, get_profile_dir
+from .quota import get_today_usage, resolve_daily_limit, resolve_warning_threshold
 
 TEMP_PREFIX = "cnki_dl_"
 
@@ -307,10 +308,16 @@ def run_diagnostics(
         lines.append("  ✗ 未找到 Playwright Chromium 或桌面 Edge/Chrome，请安装浏览器或运行 playwright install chromium")
         unfixable_issues += 1
 
-    lines.append("== 5. 下载临时目录 ==")
+    lines.append("== 5. 下载临时目录与日频计数 ==")
     lines.append(
         f"  {'无残留' if not res else f'ℹ 检测到 {len(res)} 个历史临时目录（可由 --fix 清理）'}"
     )
+    today_date, today_used = get_today_usage()
+    warn_th = resolve_warning_threshold()
+    hard_lim = resolve_daily_limit()
+    lim_desc = f"硬上限 {hard_lim} 次" if hard_lim is not None else "未设硬上限（默认仅软提醒）"
+    warn_desc = f"软提醒阈值 {warn_th} 次" if warn_th is not None else "已关闭软提醒"
+    lines.append(f"  今日（{today_date}）本地下载尝试：{today_used} 次（{warn_desc}；{lim_desc}）")
 
     if fix:
         lines.append("\n== 执行清理 ==")

@@ -92,10 +92,12 @@ class UnifiedCnkiService(McpToolService):
         browser: str | None = None,
         cdp_url: str | None = None,
         delay: float = 4.0,
+        daily_limit: int | None = None,
+        disable_daily_limit: bool = False,
         open_in_desktop_on_block: bool = True,
         auto_release_lock: bool = True,
     ) -> str:
-        """Download CNKI article PDF/CAJ files with automatic lock release, CDP option, and multi-browser fallback.
+        """Download CNKI article PDF/CAJ files with automatic lock release, manifest/resume output, and multi-browser fallback.
 
         Args:
             urls: List of official CNKI article abstract URLs (kns.cnki.net / *.cnki.net).
@@ -104,6 +106,8 @@ class UnifiedCnkiService(McpToolService):
             browser: Preferred browser (auto / msedge / chrome / playwright / system).
             cdp_url: Optional CDP endpoint (e.g. http://127.0.0.1:9222) to reuse an already-open Chrome.
             delay: Delay in seconds between downloads (default 4.0).
+            daily_limit: Optional local daily attempt hard limit (default unset; soft warning at 100 attempts).
+            disable_daily_limit: Temporarily bypass configured CNKI_DAILY_LIMIT while still recording attempts.
             open_in_desktop_on_block: Open blocked URLs in desktop browser if automation hits captcha.
             auto_release_lock: Automatically close the active search browser before downloading (ignored in CDP mode).
         """
@@ -194,6 +198,10 @@ class UnifiedCnkiService(McpToolService):
                 cmd += ["--out", out_dir]
             if effective_cdp:
                 cmd += ["--cdp-url", effective_cdp]
+            if daily_limit is not None:
+                cmd += ["--daily-limit", str(daily_limit)]
+            if disable_daily_limit:
+                cmd += ["--no-daily-limit"]
             if open_in_desktop_on_block:
                 cmd += ["--open-in-desktop"]
 

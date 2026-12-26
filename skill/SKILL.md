@@ -24,6 +24,7 @@ description: 使用 cnki-search-dl-mcp 进行中国知网（CNKI）学术文献�
    - 无需手动 `logout`：`download-papers` 默认会自动释放检索浏览器锁并复用机构 Cookies（若启用了 `CNKI_CDP_URL` 直连现有 Chrome，则完全无锁冲突）。
    - 若文献仅提供 CAJ 格式而无 PDF，可按需传 `file_format="caj"` 或 `file_format="auto"`。
    - 若单批超过 10 篇，建议改用命令行 `cnki-search-dl-mcp download --file urls.txt --out "<目标目录>" --delay 4 --open-in-desktop`，避免客户端单次工具超时。
+   - 每次下载会在保存目录自动写出 `download_manifest.json`（含 `success`/`auth_required`/`captcha_blocked`/`caj_only`/`daily_limit_reached` 状态码）；若部分失败会生成 `failed_urls.txt`，用户解决登录或验证码后可直接 `--file failed_urls.txt` 断点续下。
 6. **遇验证码与未登录处理**：
-   - 若返回 `captcha`（腾讯滑块验证码可见）或风控拦截：**立即暂停**，提示用户在弹出的浏览器窗口中手动完成拼图验证后再继续，绝不高频重试。
-   - 若返回 `未登录（.icon-notlogged）`：请用户在打开的浏览器窗口中完成学校/机构登录（或在终端运行 `cnki-search-dl-mcp login`）后重试。
+   - 若返回 `captcha_blocked`（腾讯滑块或可见安全验证）：**立即暂停**，提示用户在弹出的浏览器窗口中手动完成验证后再续下，绝不高频重试。
+   - 若返回 `auth_required`（`.icon-notlogged` 或跳转 `fsso.cnki.net`/CARSI 认证页）：请用户在打开的浏览器窗口中完成学校/机构登录（或在终端运行 `cnki-search-dl-mcp login`）后重试。

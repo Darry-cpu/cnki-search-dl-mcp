@@ -8,9 +8,11 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest]
         python-version: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@v4
@@ -20,8 +22,12 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          pip install -e ".[dev]" build
       - name: Run ruff lint
         run: ruff check src tests
       - name: Run pytest
         run: pytest -v
+      - name: Build wheel and audit package contents
+        run: |
+          python -m build --no-isolation
+          python -c "import glob, zipfile; wheels = glob.glob('dist/*.whl'); assert len(wheels) == 1, wheels; zf = zipfile.ZipFile(wheels[0]); names = zf.namelist(); zf.close(); assert 'cnki_search_dl_mcp/server.py' in names, names; bad = [n for n in names if n.startswith('tests/') or '.cnki-mcp' in n or n.endswith('.bak')]; assert not bad, bad; print('Wheel OK:', wheels[0], len(names), 'entries')"
