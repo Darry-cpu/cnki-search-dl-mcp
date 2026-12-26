@@ -1,0 +1,51 @@
+# Changelog
+
+All notable changes to `cnki-search-dl-mcp` are documented in this file.
+
+## [0.3.1] - 2026-12-27
+
+### Fixed
+- **Order-agnostic CNKI abstract URL validation**: Switched from rigid `kcms2/article/abstract\?v=` regex to `urlparse` + `parse_qs` so URLs with reordered query parameters (e.g. `?uniplatform=NZKPT&v=...`) are accepted while empty/missing `v` parameters are rejected.
+- **URL deduplication**: Deduplicated input URLs (preserving order) in both `service.download_papers()` and `downloader.main()` to prevent duplicate PDFs and wasted quota.
+- **Concurrent quota safety & strict validation**: Added cross-process lockfile (`O_CREAT | O_EXCL` with stale-lock recovery) and `os.fsync` to `quota.py`; rejected non-positive `--daily-limit` (`<= 0`) instead of silently treating it as unlimited; clamped negative `delay` values.
+- **Unified profile lock checks**: Consolidated `downloader._profile_in_use()` and `preflight.is_lockfile_held()` into `paths.is_profile_in_use()` and removed dead/thin helpers (`get_mcp_profile`, `QuotaDecision.to_dict`).
+- **Journal verification detection**: Added visible verification-text check (`has_visible_verification_text`) to `journal_index.py` so text-based rate-limit pages return structured `captcha` errors.
+- **CDP startup & setup**: Skipped unnecessary local profile creation when `CNKI_CDP_URL` is set, added `--cdp-url` to `setup`, fixed TOML escaping via `json.dumps`, and added Linux `microsoft-edge` orphan detection in `preflight.py`.
+
+## [0.3.0] - 2026-12-27
+
+### Added
+- **Structured CNKI download status classification**: Distinguished `success`, `auth_required` (`.icon-notlogged` and `fsso.cnki.net`/`login.cnki.net`/CARSI/SSO redirects), `captcha_blocked` (visible Tencent slider + visible verification text), `caj_only`, `invalid_page`, `daily_limit_reached`, and `error`.
+- **Download manifest & one-step resume**: Automatically wrote `download_manifest.json` and (when failures exist) `failed_urls.txt` in the target output directory, cleaning stale `failed_urls.txt` upon full success.
+- **Lightweight local daily download counter** (`quota.py`): Recorded daily download attempts in `<CNKI_MCP_HOME>/download_quota.json` with a conservative soft warning at 100 attempts (`CNKI_DAILY_WARN`), optional hard cap (`CNKI_DAILY_LIMIT` / `--daily-limit`), `--no-daily-limit` override, and live display in `doctor` / `check-status`.
+- **Windows + Ubuntu CI matrix & wheel audit**: Expanded GitHub Actions CI to test `ubuntu-latest` + `windows-latest` × Python 3.11 / 3.12 and verify built wheels exclude `tests/`, `.cnki-mcp`, and `.bak` files.
+
+## [0.2.2] - 2026-12-26
+
+### Fixed
+- **Windows anonymous pipe hang on download**: Passed `stdin=subprocess.DEVNULL` and redirected `downloader` output to a temporary log file so lingering browser helpers cannot hold open stdout/stderr pipes after exit.
+- **Exact Playwright Chromium revision check**: Made `ensure_browser_path()` return `None` when the installed `ms-playwright` directory lacks the exact `chromium-<rev>` required by the installed Playwright package, jumping straight to desktop Edge/Chrome.
+- **Direct CNKI journal search URL & auto-expand**: Switched `check-journal-index` to `https://navi.cnki.net/knavi/journals/search?q=...&field=TI|ISSN|CN` with NFKC name normalization and automatic click on `更多介绍` to capture `ISSN`, `CN`, and full indexing history.
+
+## [0.2.1] - 2026-12-26
+
+### Fixed
+- **Upstream `CNKI_MCP_HOME` synchronization** (`paths.py`): Synced `cnki_mcp.core.config` path constants dynamically at runtime, fixing split-brain profile paths and GitHub Actions CI failures on fresh runners.
+- **Download CLI argument-injection defense**: Validated all URLs in `service.download_papers()` and passed them via a temporary UTF-8 `--file` instead of raw positional args (also preventing Windows command-line overflow).
+- **HTTP/SSE transport lifecycle**: Overrode `start_network()` to bypass headless `auth.ensure_login()` deadlock and automatically restored network browser leases after `download_papers(auto_release_lock=True)`.
+- **Multi-engine failure accounting**: Preserved non-retryable failures (`permanent_failures`) across browser engine fallbacks so partial failures are never overwritten as full success.
+- **Strict journal URL & badge tag matching**: Validated `navi.cnki.net/knavi/detail` via `urlparse` and restricted index-tag matching to badge/inclusion sections with ASCII word boundaries (eliminating `CSSCI` → `SCI`, `CASS` → `CAS`, and nav-bar false positives).
+- **Hardened runtime, downloader, preflight & client config**: Added `get_page()` tab recovery, exception-safe `close()`, PDF `%PDF-` magic-byte check, `is_visible()` button check, POSIX `ps` scanning, accurate `doctor --fix` exit codes, and venv-first CLI detection.
+
+## [0.2.0] - 2026-12-26
+
+### Added
+- **`check-journal-index` tool**: Query CNKI journal core indexing tags (北大核心 / CSSCI / CSCD / SCI / EI / AMI / Scopus) and composite/comprehensive impact factors.
+- **Optional CDP attach mode** (`CNKI_CDP_URL` / `--cdp-url`): Reuse an already-open Chrome debugging session without closing the user's browser on exit.
+- **Precise DOM checks & CAJ option**: Added `#tcaptcha_transform_dy` viewport visibility check, `.icon-notlogged` detection, `#pdfDown`/`#cajDown` selectors, and `file_format="pdf"|"caj"|"auto"`.
+- **Bundled agent skill**: Added `skill/SKILL.md` for Claude Code / Cursor / Antigravity best-practice workflows.
+
+## [0.1.0] - 2026-12-24
+
+### Added
+- Initial standalone unified MCP server & CLI (`cnki-search-dl-mcp`) combining CNKI search/metadata (`cnki-mcp`), anti-deadlock runtime login, automatic lock release, multi-browser PDF downloading, preflight diagnostics (`doctor`), and multi-client MCP registration (`setup`).

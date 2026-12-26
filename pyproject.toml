@@ -38,6 +38,7 @@ dev = [
 Homepage = "https://github.com/Darry-cpu/cnki-search-dl-mcp"
 Repository = "https://github.com/Darry-cpu/cnki-search-dl-mcp"
 Issues = "https://github.com/Darry-cpu/cnki-search-dl-mcp/issues"
+Changelog = "https://github.com/Darry-cpu/cnki-search-dl-mcp/blob/main/CHANGELOG.md"
 
 [project.scripts]
 cnki-search-dl-mcp = "cnki_search_dl_mcp.cli:main"
