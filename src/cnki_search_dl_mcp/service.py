@@ -1,4 +1,4 @@
-"""Unified CNKI service combining search, metadata, anti-deadlock login, PDF download, and diagnostics."""
+"""Unified CNKI service combining search, journal indexing, anti-deadlock login, PDF/CAJ download, and diagnostics."""
 from __future__ import annotations
 
 import os
@@ -12,6 +12,7 @@ from cnki_mcp.server.search_cache import SearchResultCache
 from cnki_mcp.server.tool_registry import McpToolService
 
 from .downloader import ensure_browser_path
+from .journal_index import query_journal_index_on_page
 from .preflight import run_diagnostics
 from .runtime import DesktopAwareRuntime, ensure_cnki_default_profile, restore_browser_window
 
@@ -19,7 +20,7 @@ DOWNLOAD_TIMEOUT_SECONDS = 3600
 
 
 class UnifiedCnkiService(McpToolService):
-    """McpToolService with desktop-browser fallback, anti-deadlock login, and integrated PDF download."""
+    """McpToolService with desktop/CDP fallback, anti-deadlock login, journal index query, and PDF/CAJ download."""
 
     def __init__(
         self,
@@ -56,31 +57,43 @@ class UnifiedCnkiService(McpToolService):
         restore_browser_window()
         return {"success": True, "profile": resolved_profile}
 
+    def check_journal_index(self, query: str) -> dict[str, Any]:
+        """Query a journal's CNKI indexing databases (北大核心/CSSCI/CSCD/SCI/EI) and impact factors.
+
+        Args:
+            query: Journal name (e.g. "法学研究"), ISSN, CN number, or `navi.cnki.net/knavi/detail` URL.
+        """
+        return self.worker.call(lambda page: query_journal_index_on_page(page, query))
+
     def download_papers(
         self,
         urls: list[str],
         out_dir: str | None = None,
+        file_format: str = "pdf",
         browser: str | None = None,
+        cdp_url: str | None = None,
         delay: float = 4.0,
         open_in_desktop_on_block: bool = True,
         auto_release_lock: bool = True,
     ) -> str:
-        """Download CNKI article PDFs with automatic profile-lock release and multi-browser fallback.
+        """Download CNKI article PDF/CAJ files with automatic lock release, CDP option, and multi-browser fallback.
 
         Args:
             urls: List of official CNKI article abstract URLs (kns.cnki.net / *.cnki.net).
-            out_dir: Output directory for PDFs (defaults to ~/Downloads/知网文献).
+            out_dir: Output directory for downloaded files (defaults to ~/Downloads/知网文献).
+            file_format: Desired format: "pdf" (default), "caj", or "auto" (PDF preferred, fallback to CAJ).
             browser: Preferred browser (auto / msedge / chrome / playwright / system).
+            cdp_url: Optional CDP endpoint (e.g. http://127.0.0.1:9222) to reuse an already-open Chrome.
             delay: Delay in seconds between downloads (default 4.0).
-            open_in_desktop_on_block: Open blocked URLs in the user's desktop browser if automation hits captcha.
-            auto_release_lock: Automatically close the active search browser before downloading so the
-                downloader inherits full institutional cookies without manual logout.
+            open_in_desktop_on_block: Open blocked URLs in desktop browser if automation hits captcha.
+            auto_release_lock: Automatically close the active search browser before downloading (ignored in CDP mode).
         """
         if not urls:
             return "请提供至少一个知网文章摘要页 URL。"
 
+        effective_cdp = (cdp_url or os.environ.get("CNKI_CDP_URL") or "").strip() or None
         released_note = ""
-        if auto_release_lock and self.worker.is_running:
+        if not effective_cdp and auto_release_lock and self.worker.is_running:
             self.logout()
             released_note = "[已自动关闭检索浏览器并释放档案锁，下载器将直接复用机构登录态]\n"
 
@@ -90,12 +103,17 @@ class UnifiedCnkiService(McpToolService):
             or os.environ.get("CNKI_BROWSER_CHANNEL")
             or "auto"
         ).strip()
+        effective_format = (file_format or "pdf").strip().lower()
+        if effective_format not in ("pdf", "caj", "auto"):
+            effective_format = "pdf"
 
         cmd = [
             sys.executable,
             "-m",
             "cnki_search_dl_mcp.downloader",
             *urls,
+            "--format",
+            effective_format,
             "--browser",
             effective_browser,
             "--delay",
@@ -103,6 +121,8 @@ class UnifiedCnkiService(McpToolService):
         ]
         if out_dir:
             cmd += ["--out", out_dir]
+        if effective_cdp:
+            cmd += ["--cdp-url", effective_cdp]
         if open_in_desktop_on_block:
             cmd += ["--open-in-desktop"]
 
@@ -135,7 +155,7 @@ class UnifiedCnkiService(McpToolService):
         elif proc.returncode == 1:
             prefix = "部分下载成功（其余已按风控回退策略处理）。"
         else:
-            prefix = "下载未自动完成（若已转交桌面浏览器，请完成验证后归入目标目录）。"
+            prefix = "下载未自动完成（请查看下方原因，若已转交桌面浏览器请完成验证后归入目标目录）。"
         body = f"{prefix}\n{report}" if report else prefix
         return f"{released_note}{body}"
 

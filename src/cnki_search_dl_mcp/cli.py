@@ -29,6 +29,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     if args.browser and args.browser != "auto":
         os.environ["CNKI_BROWSER_CHANNEL"] = args.browser
         os.environ["CNKI_DL_BROWSER"] = args.browser
+    if args.cdp_url:
+        os.environ["CNKI_CDP_URL"] = args.cdp_url
     server = create_unified_server(
         transport=args.transport,
         host=args.host,
@@ -133,6 +135,11 @@ def main(argv: list[str] | None = None) -> int:
         choices=["auto", "msedge", "chrome", "playwright"],
         default="auto",
         help="首选浏览器通道（默认 auto）",
+    )
+    p_serve.add_argument(
+        "--cdp-url",
+        default=None,
+        help="可选：通过 CDP 直连已启动调试端口的现有浏览器（如 http://127.0.0.1:9222）",
     )
 
     p_login = sub.add_parser("login", help="打开知网浏览器完成一次性学校/机构登录")

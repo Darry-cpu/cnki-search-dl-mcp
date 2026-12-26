@@ -40,6 +40,15 @@ def test_build_browser_plan_auto_and_preferences():
     )
     assert len(plan_exe) == 1 and plan_exe[0]["kind"] == "exe"
 
+    plan_cdp = dl.build_browser_plan(
+        "auto",
+        desktop_browsers=desktop,
+        has_playwright_chromium=True,
+        cdp_url="http://127.0.0.1:9222",
+    )
+    assert len(plan_cdp) == 1 and plan_cdp[0]["kind"] == "cdp"
+    assert plan_cdp[0]["value"] == "http://127.0.0.1:9222"
+
 
 def test_safe_filename():
     assert dl._safe_filename('a<b>c:d/e\\f|g?h*i.pdf') == "a_b_c_d_e_f_g_h_i.pdf"

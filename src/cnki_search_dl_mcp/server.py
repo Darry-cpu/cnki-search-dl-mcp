@@ -59,13 +59,14 @@ def create_unified_server(
     if host not in {"127.0.0.1", "localhost", "::1"}:
         server.settings.transport_security = None
 
-    # Search & metadata tools (from cnki-mcp)
+    # Search & metadata tools (from cnki-mcp + journal indexing)
     server.tool(name="easy-search")(tool_service.easy_search)
     server.tool(name="advanced-search")(tool_service.advanced_search)
     server.tool(name="get-info-from-url")(tool_service.get_info_from_url)
     server.tool(name="get-info-by-detail")(tool_service.get_info_by_detail)
     server.tool(name="list-journal")(tool_service.list_journal)
     server.tool(name="search-issn")(tool_service.search_issn)
+    server.tool(name="check-journal-index")(tool_service.check_journal_index)
 
     # PDF download & diagnostics tools
     server.tool(name="download-papers")(tool_service.download_papers)

@@ -79,3 +79,50 @@ def test_download_papers_auto_releases_search_lock(tmp_path: Path, monkeypatch):
     mock_run.assert_called_once()
     assert "已自动关闭检索浏览器并释放档案锁" in out
     assert "全部下载成功" in out
+
+
+def test_download_papers_cdp_mode_skips_logout_and_passes_format(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("CNKI_MCP_HOME", str(tmp_path))
+    worker = MagicMock()
+    worker.is_running = True
+    worker.current_profile = "default"
+
+    service = UnifiedCnkiService(worker=worker)
+    fake_proc = MagicMock(returncode=0, stdout="完成：自动下载成功 1 篇", stderr="")
+
+    with patch("cnki_search_dl_mcp.service.subprocess.run", return_value=fake_proc) as mock_run:
+        service.download_papers(
+            ["https://kns.cnki.net/kcms2/article/abstract?v=test123"],
+            file_format="caj",
+            cdp_url="http://127.0.0.1:9222",
+        )
+
+    worker.close.assert_not_called()
+    called_cmd = mock_run.call_args[0][0]
+    assert "--format" in called_cmd and "caj" in called_cmd
+    assert "--cdp-url" in called_cmd and "http://127.0.0.1:9222" in called_cmd
+
+
+def test_desktop_aware_runtime_cdp_close_does_not_close_user_context(tmp_path: Path, monkeypatch):
+    from cnki_search_dl_mcp.runtime import DesktopAwareRuntime
+
+    monkeypatch.setenv("CNKI_MCP_HOME", str(tmp_path))
+    rt = DesktopAwareRuntime(cdp_url="http://127.0.0.1:9222")
+    fake_page = MagicMock()
+    fake_page.is_closed.return_value = False
+    fake_ctx = MagicMock()
+    fake_ctx.new_page.return_value = fake_page
+    fake_browser = MagicMock()
+    fake_browser.contexts = [fake_ctx]
+    fake_pw = MagicMock()
+    fake_pw.chromium.connect_over_cdp.return_value = fake_browser
+
+    with patch("cnki_search_dl_mcp.runtime.sync_playwright") as mock_sp:
+        mock_sp.return_value.start.return_value = fake_pw
+        page = rt.start()
+        assert page is fake_page
+        rt.close()
+
+    fake_page.close.assert_called_once()
+    fake_ctx.close.assert_not_called()
+    fake_pw.stop.assert_called_once()

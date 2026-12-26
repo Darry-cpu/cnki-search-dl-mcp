@@ -1,11 +1,13 @@
-"""Browser runtime helpers: multi-browser desktop fallback, profile auto-init, and window restore.
+"""Browser runtime helpers: multi-browser desktop fallback, optional CDP attach, profile auto-init, and window restore.
 
 Applies all stability improvements cleanly at runtime without mutating installed
 `cnki-mcp` site-packages files on disk:
 1. Auto-initializes `~/.cnki-mcp/profiles/default` and `config.json` on fresh machines;
 2. Supports desktop Edge / Chrome channel fallback via `CNKI_BROWSER_CHANNEL` (avoiding
    mandatory 139 MB Playwright Chromium downloads when a desktop browser is present);
-3. Restores and focuses the browser window on Windows across Chrome for Testing, Edge, and Chrome.
+3. Supports optional `CNKI_CDP_URL` (e.g. `http://127.0.0.1:9222`) to attach directly
+   to the user's already-running Chrome debugging session without closing it on exit;
+4. Restores and focuses the browser window on Windows across Chrome for Testing, Edge, and Chrome.
 """
 from __future__ import annotations
 
@@ -176,16 +178,32 @@ def restore_browser_window() -> None:
 
 
 class DesktopAwareRuntime(Runtime):
-    """Runtime subclass that uses desktop Edge/Chrome fallback without patching site-packages."""
+    """Runtime subclass with desktop Edge/Chrome fallback and optional CDP attach."""
 
-    def __init__(self, profile: str | None = None, headless: bool = False) -> None:
+    def __init__(
+        self,
+        profile: str | None = None,
+        headless: bool = False,
+        cdp_url: str | None = None,
+    ) -> None:
         ensure_cnki_default_profile()
         super().__init__(profile=profile, headless=headless)
+        self._cdp_url = (cdp_url or os.environ.get("CNKI_CDP_URL") or "").strip() or None
+        self._attached_cdp = False
 
     def start(self) -> Page:
-        """Start the persistent browser context with multi-browser channel fallback."""
+        """Start a persistent context or attach to an existing Chrome via CDP."""
         try:
             self._playwright = sync_playwright().start()
+            if self._cdp_url:
+                browser = self._playwright.chromium.connect_over_cdp(self._cdp_url)
+                self._context = (
+                    browser.contexts[0] if browser.contexts else browser.new_context()
+                )
+                self._page = self._context.new_page()
+                self._attached_cdp = True
+                return self._page
+
             self._context = launch_cnki_context(
                 self._playwright.chromium,
                 user_data_dir=str(self._profile_path),
@@ -193,10 +211,24 @@ class DesktopAwareRuntime(Runtime):
                 viewport={"width": 1280, "height": 720},
             )
             self._page = self._context.new_page()
+            self._attached_cdp = False
             return self._page
         except Exception as exc:
             self.close()
             raise CnkiMcpError(f"failed to start browser context: {exc}") from exc
+
+    def close(self) -> None:
+        """Close resources safely without terminating the user's browser when attached over CDP."""
+        if self._page is not None and not self._page.is_closed():
+            self._page.close()
+        if self._context is not None and not self._attached_cdp:
+            self._context.close()
+        if self._playwright is not None:
+            self._playwright.stop()
+        self._page = None
+        self._context = None
+        self._playwright = None
+        self._attached_cdp = False
 
 
 def interactive_login(profile: str | None = None, browser_channel: str | None = None) -> int:

@@ -3,28 +3,30 @@
 [![Python >=3.11](https://img.shields.io/badge/python-%3E%3D3.11-blue.svg)](https://www.python.org/)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-**知网（CNKI）检索 + 多浏览器 PDF 下载一体化独立 MCP 服务器与命令行工具**。
+**知网（CNKI）检索 + 期刊收录/影响因子查询 + 多浏览器 PDF/CAJ 下载一体化独立 MCP 服务器与命令行工具**。
 
-将知网文献检索（基于 [`cnki-mcp`](https://github.com/sepinetam/cnki-mcp)）与多浏览器风控回退 PDF 下载、档案锁自动协调、健康体检打包为**单个开箱即用的 MCP 服务**，无需手工修改源码补丁、无需维护两个分开的 MCP 服务、无需在检索和下载之间手动 `logout`。
+将知网文献检索（基于 [`cnki-mcp`](https://github.com/sepinetam/cnki-mcp)）、期刊核心收录与影响因子查询、多浏览器风控回退下载、可选 CDP 直连现有 Chrome、档案锁自动协调与健康体检打包为**单个开箱即用的 MCP 服务**，无需手工修改源码补丁、无需维护两个分开的 MCP 服务、无需在检索和下载之间手动 `logout`。
 
 ---
 
 ## 核心特性
 
-1. **单服务一体化（检索 + 下载 + 体检）**
-   - 内置全部检索与元数据工具：`easy-search`、`advanced-search`、`get-info-from-url`、`get-info-by-detail`、`list-journal`、`search-issn`、`login`、`logout`。
-   - 内置全文下载与体检工具：`download-papers`、`check-status`。
-2. **自动释放档案锁（零手动切换）**
-   - 调用 `download-papers` 时，若检索浏览器正在占用 `~/.cnki-mcp/profiles/default` 单例锁，服务自动先安全关闭检索浏览器释放档案锁，让下载器直接继承完整机构登录 Cookies。
-3. **运行时自动防自锁，无需手改 site-packages**
-   - 在运行时自动绕过上游 `auth.ensure_login()` 的无头预检抢锁问题，消除反复 30 秒超时。
-   - 首次启动自动初始化 `~/.cnki-mcp/profiles/default` 与 `config.json`。
+1. **单服务一体化（11 个 MCP 工具）**
+   - 检索与元数据：`easy-search`、`advanced-search`、`get-info-from-url`、`get-info-by-detail`、`list-journal`、`search-issn`、`check-journal-index`（查北大核心/CSSCI/CSCD/SCI/EI 收录与复合/综合影响因子）。
+   - 会话控制：`login`、`logout`。
+   - 全文下载与体检：`download-papers`（支持 `pdf` / `caj` / `auto`）、`check-status`。
+2. **精确 DOM 判定，零误报**
+   - 腾讯滑块验证码可见性精准检测（`#tcaptcha_transform_dy` 且 `top >= 0`，排除隐藏预加载容器误报）。
+   - 明确区分「未登录（`.icon-notlogged`）」「滑块风控」「仅提供 CAJ 无 PDF」，不再盲目切换浏览器空转。
+3. **自动释放档案锁 & 可选 CDP 直连现有 Chrome**
+   - 默认模式：调用 `download-papers` 时自动先安全关闭检索浏览器释放 `~/.cnki-mcp/profiles/default` 档案锁，让下载器直接继承完整机构 Cookies。
+   - **可选 CDP 模式**：设置 `CNKI_CDP_URL=http://127.0.0.1:9222`（或传 `--cdp-url`），直接复用你日常已开启校园 VPN / 已登录知网的 Chrome 窗口，零锁冲突且退出时不会关闭你的浏览器。
 4. **多桌面浏览器自动回退（免下载 139 MB 内置 Chromium）**
    - 自动探测本机已安装的 Microsoft Edge / Google Chrome / Playwright Chromium。
-   - 遇到知网安全验证、滑块验证码或频控时，自动按浏览器链分级切换重试；若全部自动通道仍受限，可自动调用本机日常桌面浏览器打开剩余链接供人工完成验证下载。
-5. **一键客户端注册 & 命令行批量下载**
+   - 遇到知网安全验证或频控时自动按浏览器链分级切换重试；若仍受限，可自动调用本机日常桌面浏览器打开剩余链接供人工完成验证下载。
+5. **一键客户端注册 & 随附 `SKILL.md`**
    - `cnki-search-dl-mcp setup --register-mcp` 自动识别并安全合并写入 Claude Desktop、Claude Code、Cursor、Windsurf、Antigravity、Gemini CLI、Cline、MiMoCode 等客户端配置（自动备份 `.bak`）。
-   - 大批量下载支持命令行 `cnki-search-dl-mcp download --file urls.txt`，不受 MCP 单次调用超时限制。
+   - 仓库自带轻量 [`skill/SKILL.md`](skill/SKILL.md)，可复制到 `.claude/skills/cnki-research/` 或对应 AI 客户端技能目录，让 AI 按最佳实践串行检索、查刊、下载与处理验证码。
 
 ---
 
@@ -96,11 +98,15 @@ cnki-search-dl-mcp login
 
 在弹出的浏览器窗口中完成一次知网机构登录，登录态会持久化保存在 `~/.cnki-mcp/profiles/default`，后续无需重复登录。
 
-### 第 3 步：重启 AI 客户端即可在对话中使用
+> **可选 CDP 直连模式**：如果你希望直接复用自己平时开着调试端口的 Chrome（如 `chrome.exe --remote-debugging-port=9222`），只需在环境变量中增加 `"CNKI_CDP_URL": "http://127.0.0.1:9222"` 或启动时传 `--cdp-url http://127.0.0.1:9222`，即可免登录独立档案直接复用现有会话。
 
-重启客户端后，即可直接向 AI 提问，例如：
-- 「用知网检索近五年关于数据产权的 CSSCI 核心期刊论文」
-- 「把刚才筛出的前 5 篇论文 PDF 下载到 `~/Downloads/知网文献/数据产权`」
+### 第 3 步（可选）：安装随附 Agent Skill
+
+```bash
+# 例如安装到 Claude Code / 通用 .agents/skills 目录
+mkdir -p ~/.claude/skills/cnki-research
+cp skill/SKILL.md ~/.claude/skills/cnki-research/SKILL.md
+```
 
 ---
 
@@ -116,7 +122,8 @@ cnki-search-dl-mcp login
 | `get-info-by-detail` | 元数据 | 按篇名/作者/刊名等字段精确定位并获取详情 |
 | `list-journal` | 期刊 | 按 ISSN、年份与期号列出整期目录 |
 | `search-issn` | 期刊 | 按刊名查询标准刊名与 ISSN |
-| `download-papers` | 下载 | 批量下载知网 PDF（自动释放检索锁 + 多浏览器风控回退 + 桌面浏览器接管） |
+| `check-journal-index` | 期刊 | 查询期刊收录数据库（北大核心/CSSCI/CSCD/SCI/EI 等）与复合/综合影响因子 |
+| `download-papers` | 下载 | 批量下载知网 PDF/CAJ（自动释放检索锁 + 精确验证码/未登录判定 + 多浏览器回退 + CDP 支持） |
 | `check-status` | 体检 | 检查档案、Cookies、锁状态、浏览器通道与僵尸进程（支持 `fix=true` 清理） |
 
 ---
@@ -126,8 +133,9 @@ cnki-search-dl-mcp login
 除了作为 MCP 服务器，本工具也可直接当作命令行工具使用：
 
 ```bash
-# 1. 启动 MCP 服务器（默认 stdio；也支持 --transport http|sse）
+# 1. 启动 MCP 服务器（默认 stdio；也支持 --transport http|sse 与 --cdp-url）
 cnki-search-dl-mcp serve --transport stdio
+cnki-search-dl-mcp serve --cdp-url http://127.0.0.1:9222
 
 # 2. 一次性机构登录
 cnki-search-dl-mcp login
@@ -135,11 +143,11 @@ cnki-search-dl-mcp login
 # 3. 命令行批量下载（大批量推荐，避免客户端超时）
 cnki-search-dl-mcp download --file urls.txt --out "./pdfs" --delay 4 --open-in-desktop
 
+# 支持 PDF / CAJ / auto（优先 PDF，无则回退 CAJ）及 CDP 直连
+cnki-search-dl-mcp download --file urls.txt --format auto --cdp-url http://127.0.0.1:9222
+
 # 查看本机探测到的 Playwright 与桌面浏览器
 cnki-search-dl-mcp download --list-browsers
-
-# 直接指定浏览器通道（auto / msedge / chrome / playwright / system）
-cnki-search-dl-mcp download --file urls.txt --browser msedge --open-in-desktop
 
 # 4. 体检与清理孤儿浏览器 / 多余实例 / 临时目录
 cnki-search-dl-mcp doctor
@@ -153,9 +161,10 @@ cnki-search-dl-mcp doctor --fix
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `CNKI_MCP_HOME` | `~/.cnki-mcp` | 知网浏览器档案根目录 |
+| `CNKI_CDP_URL` | 未设置 | 可选：CDP 调试地址（如 `http://127.0.0.1:9222`），直连现有 Chrome 会话 |
 | `CNKI_BROWSER_CHANNEL` | `auto` | 检索首选浏览器通道（`auto` / `msedge` / `chrome` / `playwright`） |
 | `CNKI_DL_BROWSER` | `auto` | 下载首选浏览器通道（`auto` / `msedge` / `chrome` / `playwright` / `system`） |
-| `CNKI_DL_OUT` | `~/Downloads/知网文献` | 默认 PDF 下载保存目录 |
+| `CNKI_DL_OUT` | `~/Downloads/知网文献` | 默认 PDF/CAJ 下载保存目录 |
 | `PLAYWRIGHT_BROWSERS_PATH` | 自动探测 | Playwright Chromium 浏览器目录 |
 
 ---
@@ -163,10 +172,9 @@ cnki-search-dl-mcp doctor --fix
 ## 常见问题排查
 
 - **检索连续超时**：运行 `cnki-search-dl-mcp doctor --fix` 清理重复服务实例或孤儿浏览器进程。
-- **下载提示未触发 PDF 下载**：
-  1. 确认已完成机构登录（`cnki-search-dl-mcp login`）；
-  2. 部分早期文献在知网仅提供 CAJ 格式而无 PDF；
-  3. 遭遇知网滑块/安全验证时，开启 `open_in_desktop_on_block=true`（默认开启）会自动交由桌面浏览器打开供人工完成验证下载。
+- **下载提示未登录（`.icon-notlogged`）**：运行 `cnki-search-dl-mcp login` 完成机构登录，或通过 `CNKI_CDP_URL` 直连已登录的日常 Chrome。
+- **下载提示仅提供 CAJ 格式**：部分早期文献在知网无 PDF 按钮，传入 `--format caj` 或 `file_format="auto"` 即可下载 CAJ。
+- **命中腾讯滑块验证码**：默认开启 `open_in_desktop_on_block=true` 会自动交由桌面浏览器打开供人工完成拼图验证下载。
 - **仅放行知网官方域名**：下载器内置域名白名单校验，仅处理 `kns.cnki.net` / `*.cnki.net` 下的摘要页链接。
 
 ---
@@ -176,6 +184,7 @@ cnki-search-dl-mcp doctor --fix
 ```bash
 pip install -e ".[dev]"
 pytest -v
+ruff check src tests
 ```
 
 ---
@@ -183,4 +192,5 @@ pytest -v
 ## 致谢与许可
 
 - 知网检索底层引擎基于开源项目 [sepinetam/cnki-mcp](https://github.com/sepinetam/cnki-mcp)（GPL-3.0）。
-- 本项目同样遵循 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 协议开源。请仅在拥有合法机构/个人访问权限的前提下，遵守中国知网服务条款合理使用。
+- 腾讯滑块验证码可见性检测、未登录态/下载按钮 DOM 选择器与期刊收录查询思路参考了开源项目 [cookjohn/cnki-skills](https://github.com/cookjohn/cnki-skills)（MIT）。
+- 本项目遵循 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 协议开源。请仅在拥有合法机构/个人访问权限的前提下，遵守中国知网服务条款合理使用。
