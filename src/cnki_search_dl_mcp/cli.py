@@ -112,7 +112,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Delegate `download` directly to downloader_main so all its flags work verbatim
     if raw_argv and raw_argv[0] == "download":
-        return downloader_main(raw_argv[1:])
+        return downloader_main(raw_argv[1:], prog="cnki-search-dl-mcp download")
 
     parser = argparse.ArgumentParser(
         prog="cnki-search-dl-mcp",

@@ -65,6 +65,17 @@ def _detect_top_key(data: dict[str, Any]) -> str:
     return ""
 
 
+def _resolve_installed_cli() -> str | None:
+    """Prefer the console script next to `sys.executable` (works in unactivated venvs) before PATH."""
+    exe_dir = Path(sys.executable).resolve().parent
+    names = ("cnki-search-dl-mcp.exe", "cnki-search-dl-mcp") if sys.platform == "win32" else ("cnki-search-dl-mcp",)
+    for name in names:
+        cand = exe_dir / name
+        if cand.is_file():
+            return str(cand)
+    return shutil.which("cnki-search-dl-mcp")
+
+
 def build_server_config(
     *,
     command: str | None = None,
@@ -72,7 +83,7 @@ def build_server_config(
     playwright_browsers_path: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Build standard MCP server config entry for `cnki-search-dl`."""
-    resolved_cmd = command or shutil.which("cnki-search-dl-mcp")
+    resolved_cmd = command or _resolve_installed_cli()
     if resolved_cmd:
         cmd_str = resolved_cmd
         args = ["serve", "--transport", "stdio"]
@@ -143,6 +154,10 @@ def detect_client_mcp_configs(home: Path | None = None) -> list[tuple[str, Path]
     add(
         "Cline (VS Code)",
         appdata / "Code" / "User" / "globalStorage" / "saoudrizwan.claude-dev" / "settings" / "cline_mcp_settings.json",
+    )
+    add(
+        "Cline (VS Code)",
+        h / "Library" / "Application Support" / "Code" / "User" / "globalStorage" / "saoudrizwan.claude-dev" / "settings" / "cline_mcp_settings.json",
     )
     if home is None:
         add("Project .mcp.json", Path.cwd() / ".mcp.json")

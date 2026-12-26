@@ -1,4 +1,4 @@
-"""知网 MCP 工具链体检与僵尸进程/临时目录复位（支持 CLI 与 MCP 工具调用）。"""
+"""知网 MCP 工具链体检与僵尸进程/临时目录复位（支持 Windows / macOS / Linux）。"""
 from __future__ import annotations
 
 import datetime
@@ -13,7 +13,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from .downloader import detect_desktop_browsers, ensure_browser_path, get_mcp_profile
+from .downloader import detect_desktop_browsers, ensure_browser_path
+from .paths import get_cnki_home, get_profile_dir
 
 TEMP_PREFIX = "cnki_dl_"
 
@@ -40,9 +41,51 @@ def wmi_sort_key(val: str) -> int:
     return int(m.group(1)) if m else 0
 
 
+def _load_posix_processes() -> list[dict[str, Any]]:
+    try:
+        out = subprocess.run(
+            ["ps", "-eo", "pid=,ppid=,args="],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        if out.returncode != 0:
+            return []
+        procs: list[dict[str, Any]] = []
+        for line in (out.stdout or "").splitlines():
+            parts = line.strip().split(None, 2)
+            if len(parts) < 3:
+                continue
+            try:
+                pid = int(parts[0])
+                ppid = int(parts[1])
+            except ValueError:
+                continue
+            cmdline = parts[2]
+            lower = cmdline.lower()
+            if any(
+                tok in lower
+                for tok in ("chrome", "chromium", "msedge", "microsoft edge", "python", "node", "cnki")
+            ):
+                procs.append(
+                    {
+                        "ProcessId": pid,
+                        "ParentProcessId": ppid,
+                        "Name": Path(cmdline.split()[0]).name,
+                        "CreationDate": "",
+                        "CommandLine": cmdline,
+                    }
+                )
+        return procs
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def load_processes() -> list[dict[str, Any]]:
     if sys.platform != "win32":
-        return []
+        return _load_posix_processes()
     try:
         out = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", PS_LIST],
@@ -61,8 +104,14 @@ def load_processes() -> list[dict[str, Any]]:
         return []
 
 
-def classify_processes(procs: list[dict[str, Any]], *, current_pid: int | None = None) -> dict[str, Any]:
+def classify_processes(
+    procs: list[dict[str, Any]],
+    *,
+    current_pid: int | None = None,
+    cnki_home: Path | None = None,
+) -> dict[str, Any]:
     by_pid = {int(p["ProcessId"]): p for p in procs if p.get("ProcessId")}
+    home_marker = str(get_cnki_home(cnki_home)).lower()
 
     def cmd(p: dict[str, Any]) -> str:
         return (p.get("CommandLine") or "").lower()
@@ -71,14 +120,18 @@ def classify_processes(procs: list[dict[str, Any]], *, current_pid: int | None =
         pid
         for pid, p in by_pid.items()
         if ("cnki-mcp" in cmd(p) or "cnki-search-dl-mcp" in cmd(p) or "cnki_search_dl_mcp" in cmd(p))
-        and "serve" in cmd(p)
+        and re.search(r"\bserve\b", cmd(p))
     }
-    drivers = {pid for pid, p in by_pid.items() if "node.exe" in cmd(p) and "run-driver" in cmd(p)}
+    drivers = {
+        pid
+        for pid, p in by_pid.items()
+        if ("node" in cmd(p)) and "run-driver" in cmd(p)
+    }
     chrome_main = {
         pid
         for pid, p in by_pid.items()
-        if ("chrome.exe" in cmd(p) or "msedge.exe" in cmd(p))
-        and ".cnki-mcp" in cmd(p)
+        if any(b in cmd(p) for b in ("chrome", "chromium", "msedge", "microsoft edge"))
+        and (".cnki-mcp" in cmd(p) or (home_marker and home_marker in cmd(p)))
         and "--type=" not in cmd(p)
     }
 
@@ -121,7 +174,7 @@ def classify_processes(procs: list[dict[str, Any]], *, current_pid: int | None =
         }
         for r, m in roots.items()
     ]
-    inst.sort(key=lambda d: wmi_sort_key(d["created_raw"]))
+    inst.sort(key=lambda d: (wmi_sort_key(d["created_raw"]), d["root"]))
     mcp_dup = [
         d["root"]
         for d in (inst[:-1] if len(inst) > 1 else [])
@@ -140,7 +193,7 @@ def classify_processes(procs: list[dict[str, Any]], *, current_pid: int | None =
 
 
 def is_lockfile_held(profile_dir: Path | None = None) -> bool:
-    target = profile_dir or get_mcp_profile()
+    target = profile_dir or get_profile_dir()
     lockfile = target / "lockfile"
     if not lockfile.exists():
         singleton = target / "SingletonLock"
@@ -157,13 +210,13 @@ def is_lockfile_held(profile_dir: Path | None = None) -> bool:
 def kill_pid(pid: int) -> bool:
     try:
         if sys.platform == "win32":
-            subprocess.run(
+            res = subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(pid)],
                 capture_output=True,
                 text=True,
                 timeout=30,
             )
-            return True
+            return res.returncode == 0
         os.kill(pid, 15)
         return True
     except Exception:  # noqa: BLE001
@@ -177,12 +230,18 @@ def temp_residue() -> list[Path]:
         return []
 
 
-def run_diagnostics(*, fix: bool = False, current_pid: int | None = None) -> tuple[int, str]:
+def run_diagnostics(
+    *,
+    fix: bool = False,
+    current_pid: int | None = None,
+    profile: str | None = None,
+) -> tuple[int, str]:
     """Run CNKI toolchain diagnostics and optional safe zombie cleanup.
 
     Returns `(exit_code, formatted_report)`.
     """
-    profile_dir = get_mcp_profile()
+    cdp_url = (os.environ.get("CNKI_CDP_URL") or "").strip()
+    profile_dir = get_profile_dir(profile)
     cookies = profile_dir / "Default" / "Network" / "Cookies"
     info = classify_processes(load_processes(), current_pid=current_pid)
     desktop_b = detect_desktop_browsers()
@@ -190,21 +249,25 @@ def run_diagnostics(*, fix: bool = False, current_pid: int | None = None) -> tup
     res = temp_residue()
 
     lines: list[str] = []
-    issues = 0
+    unfixable_issues = 0
+    fixable_issues = 0
 
     lines.append("== 1. 档案与单例锁 ==")
+    if cdp_url:
+        lines.append(f"  ✓ 已配置 CDP 直连模式：CNKI_CDP_URL={cdp_url}（复用现有浏览器会话，不依赖本地档案 Cookies）")
     if profile_dir.exists():
         lines.append(f"  档案目录：{profile_dir}")
     else:
-        lines.append(f"  ✗ 缺失：{profile_dir}（尚未执行过首次 login）")
-        issues += 1
+        lines.append(f"  {'ℹ' if cdp_url else '✗'} 缺失：{profile_dir}（尚未执行过首次 login）")
+        if not cdp_url:
+            unfixable_issues += 1
 
     if cookies.exists():
         mt = datetime.datetime.fromtimestamp(cookies.stat().st_mtime)
         lines.append(f"  Cookies 最后写入：{mt:%Y-%m-%d %H:%M:%S}")
-    else:
+    elif not cdp_url:
         lines.append("  ✗ Cookies 未找到，登录态可能缺失（运行 cnki-search-dl-mcp login 或调用 login 工具完成一次机构登录）")
-        issues += 1
+        unfixable_issues += 1
 
     locked = is_lockfile_held(profile_dir)
     lines.append(
@@ -218,7 +281,7 @@ def run_diagnostics(*, fix: bool = False, current_pid: int | None = None) -> tup
         for d in insts:
             lines.append(f"    root={d['root']} 进程={d['members']} 启动时间={d['created']}")
         if len(insts) > 1:
-            issues += 1
+            fixable_issues += 1
             lines.append(f"  ⚠ 存在 {len(insts)} 个并存实例（多余 {len(info['mcp_dup'])} 个），可能导致争抢档案锁")
         if info["live_chrome"]:
             lines.append(f"  活链浏览器主进程：{info['live_chrome']}（--fix 不会误杀）")
@@ -231,7 +294,7 @@ def run_diagnostics(*, fix: bool = False, current_pid: int | None = None) -> tup
     if not info["orphans"]:
         lines.append("  无")
     else:
-        issues += 1
+        fixable_issues += 1
         lines.append(f"  ⚠ {len(info['orphans'])} 个：{info['orphans']}（可由 --fix 清理）")
 
     lines.append("== 4. 可用浏览器通道 ==")
@@ -240,9 +303,9 @@ def run_diagnostics(*, fix: bool = False, current_pid: int | None = None) -> tup
         lines.append(f"  ✓ Playwright 内置：{pw_dir}")
     if desktop_b:
         lines.append(f"  ✓ 桌面现有浏览器：{', '.join(desktop_b)}")
-    if not pw_dir and not has_desk_chromium:
+    if not pw_dir and not has_desk_chromium and not cdp_url:
         lines.append("  ✗ 未找到 Playwright Chromium 或桌面 Edge/Chrome，请安装浏览器或运行 playwright install chromium")
-        issues += 1
+        unfixable_issues += 1
 
     lines.append("== 5. 下载临时目录 ==")
     lines.append(
@@ -253,7 +316,7 @@ def run_diagnostics(*, fix: bool = False, current_pid: int | None = None) -> tup
         lines.append("\n== 执行清理 ==")
         targets = info["orphans"] + info["mcp_dup"]
         killed = sum(1 for pid in targets if kill_pid(pid))
-        lines.append(f"  已清僵尸进程 {killed} 个（孤儿浏览器 / 多余服务实例）")
+        lines.append(f"  已清僵尸进程 {killed}/{len(targets)} 个（孤儿浏览器 / 多余服务实例）")
 
         def _force_rm(func, fpath, _exc):
             try:
@@ -269,11 +332,15 @@ def run_diagnostics(*, fix: bool = False, current_pid: int | None = None) -> tup
                 removed_dirs += 1
         if res:
             lines.append(f"  已清临时目录 {removed_dirs}/{len(res)} 个")
-        issues = 0
+        if killed == len(targets):
+            fixable_issues = 0
 
+    total_issues = unfixable_issues + fixable_issues
     lines.append("")
-    if issues == 0:
+    if total_issues == 0:
         lines.append("结论：链路正常。")
-    else:
+    elif fixable_issues > 0:
         lines.append("结论：发现上述可清理项或缺失项。可运行 `cnki-search-dl-mcp doctor --fix` 清理僵尸进程与临时目录。")
-    return (0 if issues == 0 else 1), "\n".join(lines)
+    else:
+        lines.append("结论：存在上述配置/环境缺失项（--fix 无法自动修复），请按提示完成浏览器安装或首次登录。")
+    return (0 if total_issues == 0 else 1), "\n".join(lines)

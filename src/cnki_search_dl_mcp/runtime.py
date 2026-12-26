@@ -1,17 +1,16 @@
-"""Browser runtime helpers: multi-browser desktop fallback, optional CDP attach, profile auto-init, and window restore.
+"""Browser runtime helpers: multi-browser desktop fallback, optional CDP attach, and window restore.
 
 Applies all stability improvements cleanly at runtime without mutating installed
 `cnki-mcp` site-packages files on disk:
-1. Auto-initializes `~/.cnki-mcp/profiles/default` and `config.json` on fresh machines;
-2. Supports desktop Edge / Chrome channel fallback via `CNKI_BROWSER_CHANNEL` (avoiding
-   mandatory 139 MB Playwright Chromium downloads when a desktop browser is present);
+1. Auto-initializes `<CNKI_MCP_HOME>/profiles/default` and syncs `cnki_mcp.core.config`;
+2. Supports desktop Edge / Chrome channel fallback via `CNKI_BROWSER_CHANNEL`;
 3. Supports optional `CNKI_CDP_URL` (e.g. `http://127.0.0.1:9222`) to attach directly
    to the user's already-running Chrome debugging session without closing it on exit;
-4. Restores and focuses the browser window on Windows across Chrome for Testing, Edge, and Chrome.
+4. Recovers cleanly if the user closes a tab (`get_page`) or window (`close`);
+5. Restores and focuses the browser window on Windows across Chrome for Testing, Edge, and Chrome.
 """
 from __future__ import annotations
 
-import json
 import os
 import sys
 from pathlib import Path
@@ -22,51 +21,7 @@ from cnki_mcp.core.runtime import Runtime
 from playwright.sync_api import Page, sync_playwright
 
 from .downloader import detect_desktop_browsers, ensure_browser_path
-
-
-def get_cnki_home(cnki_home: Path | None = None) -> Path:
-    """Return the CNKI profile root directory (respects CNKI_MCP_HOME)."""
-    if cnki_home is not None:
-        return cnki_home
-    return Path(os.environ.get("CNKI_MCP_HOME") or (Path.home() / ".cnki-mcp"))
-
-
-def ensure_cnki_default_profile(
-    cnki_home: Path | None = None,
-    profile_name: str = "default",
-) -> tuple[str, Path]:
-    """Ensure `~/.cnki-mcp/profiles/<default>` and `config.json` exist.
-
-    Prevents `cnki-mcp` from failing on fresh machines when no profile has been initialized yet.
-    Returns `(status, path)` where status is `"existing"`, `"repaired_config"`, or `"created"`.
-    """
-    home_dir = get_cnki_home(cnki_home)
-    profiles_dir = home_dir / "profiles"
-    cfg_path = profiles_dir / "config.json"
-
-    if profiles_dir.is_dir():
-        existing_dirs = [p for p in profiles_dir.iterdir() if p.is_dir()]
-        if existing_dirs:
-            if not cfg_path.is_file():
-                default_name = (
-                    profile_name
-                    if (profiles_dir / profile_name).is_dir()
-                    else sorted(p.name for p in existing_dirs)[0]
-                )
-                cfg_path.write_text(
-                    json.dumps({"default_profile": default_name}, indent=2, ensure_ascii=False),
-                    encoding="utf-8",
-                )
-                return "repaired_config", profiles_dir / default_name
-            return "existing", profiles_dir
-
-    target = profiles_dir / profile_name
-    target.mkdir(parents=True, exist_ok=True)
-    cfg_path.write_text(
-        json.dumps({"default_profile": profile_name}, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    return "created", target
+from .paths import ensure_cnki_default_profile, get_cnki_home, sync_upstream_cnki_config
 
 
 def choose_default_browser_channel(
@@ -178,7 +133,7 @@ def restore_browser_window() -> None:
 
 
 class DesktopAwareRuntime(Runtime):
-    """Runtime subclass with desktop Edge/Chrome fallback and optional CDP attach."""
+    """Runtime subclass with desktop Edge/Chrome fallback, optional CDP attach, and safe lifecycle."""
 
     def __init__(
         self,
@@ -186,22 +141,31 @@ class DesktopAwareRuntime(Runtime):
         headless: bool = False,
         cdp_url: str | None = None,
     ) -> None:
-        ensure_cnki_default_profile()
-        super().__init__(profile=profile, headless=headless)
         self._cdp_url = (cdp_url or os.environ.get("CNKI_CDP_URL") or "").strip() or None
-        self._attached_cdp = False
+        self._owns_context = True
+        if self._cdp_url:
+            sync_upstream_cnki_config()
+        else:
+            ensure_cnki_default_profile()
+        super().__init__(profile=profile, headless=headless)
 
     def start(self) -> Page:
         """Start a persistent context or attach to an existing Chrome via CDP."""
+        # Ensure any previous partially-open resources are released before (re)starting.
+        if self._playwright is not None or self._context is not None:
+            self.close()
+
         try:
             self._playwright = sync_playwright().start()
             if self._cdp_url:
                 browser = self._playwright.chromium.connect_over_cdp(self._cdp_url)
-                self._context = (
-                    browser.contexts[0] if browser.contexts else browser.new_context()
-                )
+                if browser.contexts:
+                    self._context = browser.contexts[0]
+                    self._owns_context = False
+                else:
+                    self._context = browser.new_context(locale="zh-CN")
+                    self._owns_context = True
                 self._page = self._context.new_page()
-                self._attached_cdp = True
                 return self._page
 
             self._context = launch_cnki_context(
@@ -209,26 +173,57 @@ class DesktopAwareRuntime(Runtime):
                 user_data_dir=str(self._profile_path),
                 headless=self._headless,
                 viewport={"width": 1280, "height": 720},
+                locale="zh-CN",
             )
+            self._owns_context = True
             self._page = self._context.new_page()
-            self._attached_cdp = False
             return self._page
         except Exception as exc:
             self.close()
             raise CnkiMcpError(f"failed to start browser context: {exc}") from exc
 
+    def get_page(self) -> Page:
+        """Return the active page, recreating a tab on the live context before full restart."""
+        if self._page is not None:
+            try:
+                if not self._page.is_closed():
+                    return self._page
+            except Exception:  # noqa: BLE001
+                pass
+
+        if self._context is not None:
+            try:
+                self._page = self._context.new_page()
+                return self._page
+            except Exception:  # noqa: BLE001
+                self.close()
+
+        return self.start()
+
     def close(self) -> None:
-        """Close resources safely without terminating the user's browser when attached over CDP."""
-        if self._page is not None and not self._page.is_closed():
-            self._page.close()
-        if self._context is not None and not self._attached_cdp:
-            self._context.close()
-        if self._playwright is not None:
-            self._playwright.stop()
-        self._page = None
-        self._context = None
-        self._playwright = None
-        self._attached_cdp = False
+        """Close resources safely even if the user already closed the browser window."""
+        try:
+            if self._page is not None:
+                try:
+                    if not self._page.is_closed():
+                        self._page.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            if self._context is not None and self._owns_context:
+                try:
+                    self._context.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            if self._playwright is not None:
+                try:
+                    self._playwright.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+        finally:
+            self._page = None
+            self._context = None
+            self._playwright = None
+            self._owns_context = True
 
 
 def interactive_login(profile: str | None = None, browser_channel: str | None = None) -> int:
@@ -252,3 +247,15 @@ def interactive_login(profile: str | None = None, browser_channel: str | None = 
         return 0
     finally:
         runtime.close()
+
+
+__all__ = [
+    "DesktopAwareRuntime",
+    "choose_default_browser_channel",
+    "ensure_cnki_default_profile",
+    "get_cnki_home",
+    "interactive_login",
+    "launch_cnki_context",
+    "restore_browser_window",
+    "sync_upstream_cnki_config",
+]

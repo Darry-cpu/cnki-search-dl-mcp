@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
+
+import pytest
 
 from cnki_search_dl_mcp import downloader as dl
 
@@ -53,3 +56,51 @@ def test_build_browser_plan_auto_and_preferences():
 def test_safe_filename():
     assert dl._safe_filename('a<b>c:d/e\\f|g?h*i.pdf') == "a_b_c_d_e_f_g_h_i.pdf"
     assert dl._safe_filename("   ") == "未命名"
+
+
+def test_validate_downloaded_file_checks_magic_and_cleans_fake_pdf(tmp_path: Path):
+    good = tmp_path / "good.pdf"
+    good.write_bytes(b"%PDF-1.7\ncontent")
+    dl.validate_downloaded_file(good)
+    assert good.is_file()
+
+    fake = tmp_path / "fake.pdf"
+    fake.write_text("<html><body>安全验证</body></html>", encoding="utf-8")
+    with pytest.raises(dl.RiskControlError):
+        dl.validate_downloaded_file(fake)
+    assert not fake.exists()
+
+    empty = tmp_path / "empty.pdf"
+    empty.write_bytes(b"")
+    with pytest.raises(dl.RiskControlError):
+        dl.validate_downloaded_file(empty)
+    assert not empty.exists()
+
+
+def test_multi_engine_retry_preserves_permanent_failures(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("CNKI_MCP_HOME", str(tmp_path))
+    u1 = "https://kns.cnki.net/kcms2/article/abstract?v=cajonly"
+    u2 = "https://kns.cnki.net/kcms2/article/abstract?v=riskthenok"
+    out_dir = tmp_path / "out"
+    saved_pdf = out_dir / "ok.pdf"
+
+    def fake_try(engine, urls, out_dir, profile, delay, file_format="pdf"):
+        if engine["kind"] == "playwright":
+            return [], [
+                (u1, "仅提供 CAJ", False),
+                (u2, "命中风控", True),
+            ]
+        # Second engine succeeds for u2
+        saved_pdf.write_bytes(b"%PDF-1.7\nok")
+        return [(u2, saved_pdf)], []
+
+    with (
+        patch("cnki_search_dl_mcp.downloader.detect_desktop_browsers", return_value={"msedge": Path("/edge")}),
+        patch("cnki_search_dl_mcp.downloader.ensure_browser_path", return_value=tmp_path),
+        patch("cnki_search_dl_mcp.downloader._profile_in_use", return_value=False),
+        patch("cnki_search_dl_mcp.downloader._try_download_batch_with_engine", side_effect=fake_try),
+    ):
+        rc = dl.main([u1, u2, "--out", str(out_dir), "--delay", "0"])
+
+    # u2 succeeded, u1 permanently failed -> partial success (rc=1), NOT 0!
+    assert rc == 1

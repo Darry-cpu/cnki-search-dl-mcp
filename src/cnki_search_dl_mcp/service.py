@@ -4,6 +4,8 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 from typing import Any
 
 from cnki_mcp.core import auth
@@ -11,10 +13,11 @@ from cnki_mcp.core.browser_worker import BrowserWorker
 from cnki_mcp.server.search_cache import SearchResultCache
 from cnki_mcp.server.tool_registry import McpToolService
 
-from .downloader import ensure_browser_path
+from .downloader import ensure_browser_path, is_valid_cnki_url
 from .journal_index import query_journal_index_on_page
+from .paths import ensure_cnki_default_profile, sync_upstream_cnki_config
 from .preflight import run_diagnostics
-from .runtime import DesktopAwareRuntime, ensure_cnki_default_profile, restore_browser_window
+from .runtime import DesktopAwareRuntime, restore_browser_window
 
 DOWNLOAD_TIMEOUT_SECONDS = 3600
 
@@ -28,13 +31,29 @@ class UnifiedCnkiService(McpToolService):
         worker: BrowserWorker | None = None,
         cache: SearchResultCache | None = None,
     ) -> None:
-        ensure_cnki_default_profile()
+        if os.environ.get("CNKI_CDP_URL"):
+            sync_upstream_cnki_config()
+        else:
+            ensure_cnki_default_profile()
         resolved_worker = (
             worker
             if worker is not None
             else BrowserWorker(runtime_factory=DesktopAwareRuntime)
         )
         super().__init__(worker=resolved_worker, cache=cache)
+
+    def start_network(self) -> None:
+        """Start the shared browser for HTTP/SSE transports without headless ensure_login deadlock."""
+        with self._network_lock:
+            ensure_cnki_default_profile()
+            profile = auth.require_profile()
+            if self._network_sessions > 0:
+                if not self.worker.is_running or self.worker.current_profile != profile:
+                    raise RuntimeError("network browser lease state is inconsistent")
+                self._network_sessions += 1
+                return
+            self.worker.start(profile=profile)
+            self._network_sessions = 1
 
     def login(self, profile: str | None = None) -> dict[str, Any]:
         """Log in or select a profile and start its persistent browser without headless lock contention."""
@@ -91,9 +110,31 @@ class UnifiedCnkiService(McpToolService):
         if not urls:
             return "请提供至少一个知网文章摘要页 URL。"
 
+        valid_urls: list[str] = []
+        rejected_urls: list[str] = []
+        for raw_u in urls:
+            u = (raw_u or "").strip()
+            if not u:
+                continue
+            if is_valid_cnki_url(u):
+                valid_urls.append(u)
+            else:
+                rejected_urls.append(u)
+
+        if not valid_urls:
+            return (
+                "未发现合法的知网官方摘要页 URL（仅放行 kns.cnki.net / *.cnki.net 下的 "
+                "kcms2/article/abstract?v=... 链接）。"
+            )
+
         effective_cdp = (cdp_url or os.environ.get("CNKI_CDP_URL") or "").strip() or None
+        active_profile = self.worker.current_profile
+        was_network_session = False
         released_note = ""
+
         if not effective_cdp and auto_release_lock and self.worker.is_running:
+            with self._network_lock:
+                was_network_session = self._network_sessions > 0
             self.logout()
             released_note = "[已自动关闭检索浏览器并释放档案锁，下载器将直接复用机构登录态]\n"
 
@@ -107,46 +148,77 @@ class UnifiedCnkiService(McpToolService):
         if effective_format not in ("pdf", "caj", "auto"):
             effective_format = "pdf"
 
-        cmd = [
-            sys.executable,
-            "-m",
-            "cnki_search_dl_mcp.downloader",
-            *urls,
-            "--format",
-            effective_format,
-            "--browser",
-            effective_browser,
-            "--delay",
-            str(delay),
-        ]
-        if out_dir:
-            cmd += ["--out", out_dir]
-        if effective_cdp:
-            cmd += ["--cdp-url", effective_cdp]
-        if open_in_desktop_on_block:
-            cmd += ["--open-in-desktop"]
-
-        env = os.environ.copy()
-        browser_dir = ensure_browser_path()
-        if browser_dir is not None:
-            env["PLAYWRIGHT_BROWSERS_PATH"] = str(browser_dir)
-        env.setdefault("PYTHONIOENCODING", "utf-8")
-        env.setdefault("PYTHONUTF8", "1")
-
+        # Pass URLs via a temporary UTF-8 file to prevent CLI argument injection and Windows
+        # command-line length overflow on large batches with long CNKI `v=` tokens.
+        tmp_urls_path: Path | None = None
         try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
+            with tempfile.NamedTemporaryFile(
+                mode="w",
                 encoding="utf-8",
-                errors="replace",
-                env=env,
-                timeout=DOWNLOAD_TIMEOUT_SECONDS,
-            )
-        except subprocess.TimeoutExpired:
-            return (
-                f"{released_note}下载超时（超过 {DOWNLOAD_TIMEOUT_SECONDS} 秒），"
-                "请减少单批数量或改用命令行 `cnki-search-dl-mcp download --file urls.txt`。"
+                prefix="cnki_urls_",
+                suffix=".txt",
+                delete=False,
+            ) as f:
+                f.write("\n".join(valid_urls) + "\n")
+                tmp_urls_path = Path(f.name)
+
+            cmd = [
+                sys.executable,
+                "-m",
+                "cnki_search_dl_mcp.downloader",
+                "--file",
+                str(tmp_urls_path),
+                "--format",
+                effective_format,
+                "--browser",
+                effective_browser,
+                "--delay",
+                str(delay),
+            ]
+            if active_profile:
+                cmd += ["--profile", active_profile]
+            if out_dir:
+                cmd += ["--out", out_dir]
+            if effective_cdp:
+                cmd += ["--cdp-url", effective_cdp]
+            if open_in_desktop_on_block:
+                cmd += ["--open-in-desktop"]
+
+            env = os.environ.copy()
+            browser_dir = ensure_browser_path()
+            if browser_dir is not None:
+                env["PLAYWRIGHT_BROWSERS_PATH"] = str(browser_dir)
+            env.setdefault("PYTHONIOENCODING", "utf-8")
+            env.setdefault("PYTHONUTF8", "1")
+
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=env,
+                    timeout=DOWNLOAD_TIMEOUT_SECONDS,
+                )
+            except subprocess.TimeoutExpired:
+                return (
+                    f"{released_note}下载超时（超过 {DOWNLOAD_TIMEOUT_SECONDS} 秒），"
+                    "请减少单批数量或改用命令行 `cnki-search-dl-mcp download --file urls.txt`。"
+                )
+        finally:
+            if tmp_urls_path is not None:
+                tmp_urls_path.unlink(missing_ok=True)
+            # In HTTP/SSE mode there is no `login` tool, so restore the network browser lease.
+            if was_network_session:
+                with self._network_lock:
+                    if not self.worker.is_running:
+                        self.worker.start(profile=active_profile)
+
+        rejected_note = ""
+        if rejected_urls:
+            rejected_note = (
+                f"[已跳过 {len(rejected_urls)} 个非知网官方摘要页链接]\n"
             )
 
         report = ((proc.stdout or "") + (proc.stderr or "")).strip()
@@ -157,7 +229,7 @@ class UnifiedCnkiService(McpToolService):
         else:
             prefix = "下载未自动完成（请查看下方原因，若已转交桌面浏览器请完成验证后归入目标目录）。"
         body = f"{prefix}\n{report}" if report else prefix
-        return f"{released_note}{body}"
+        return f"{released_note}{rejected_note}{body}"
 
     def check_status(self, fix: bool = False) -> str:
         """Check CNKI profile, cookies, lockfile, browser channels, and orphan processes."""
