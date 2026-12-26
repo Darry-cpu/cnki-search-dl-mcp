@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .downloader import detect_desktop_browsers, ensure_browser_path
-from .paths import get_cnki_home, get_profile_dir
+from .paths import get_cnki_home, get_profile_dir, is_profile_in_use
 from .quota import get_today_usage, resolve_daily_limit, resolve_warning_threshold
 
 TEMP_PREFIX = "cnki_dl_"
@@ -131,7 +131,7 @@ def classify_processes(
     chrome_main = {
         pid
         for pid, p in by_pid.items()
-        if any(b in cmd(p) for b in ("chrome", "chromium", "msedge", "microsoft edge"))
+        if any(b in cmd(p) for b in ("chrome", "chromium", "msedge", "microsoft edge", "microsoft-edge"))
         and (".cnki-mcp" in cmd(p) or (home_marker and home_marker in cmd(p)))
         and "--type=" not in cmd(p)
     }
@@ -191,21 +191,6 @@ def classify_processes(
         "instances": inst,
         "mcp_dup": mcp_dup,
     }
-
-
-def is_lockfile_held(profile_dir: Path | None = None) -> bool:
-    target = profile_dir or get_profile_dir()
-    lockfile = target / "lockfile"
-    if not lockfile.exists():
-        singleton = target / "SingletonLock"
-        if sys.platform != "win32" and (singleton.is_symlink() or singleton.exists()):
-            return True
-        return False
-    try:
-        with open(lockfile, "r+b"):
-            return False
-    except OSError:
-        return True
 
 
 def kill_pid(pid: int) -> bool:
@@ -270,7 +255,7 @@ def run_diagnostics(
         lines.append("  ✗ Cookies 未找到，登录态可能缺失（运行 cnki-search-dl-mcp login 或调用 login 工具完成一次机构登录）")
         unfixable_issues += 1
 
-    locked = is_lockfile_held(profile_dir)
+    locked = is_profile_in_use(profile_dir)
     lines.append(
         f"  Chromium 档案锁（lockfile）：{'占用中（浏览器运行中）' if locked else '空闲（可直接原档案下载）'}"
     )

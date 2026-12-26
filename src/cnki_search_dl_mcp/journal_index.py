@@ -6,7 +6,7 @@ import unicodedata
 from typing import Any
 from urllib.parse import urlencode, urlparse
 
-from .downloader import has_visible_tencent_captcha
+from .downloader import has_visible_tencent_captcha, has_visible_verification_text
 
 JOURNAL_SEARCH_URL = "https://navi.cnki.net/knavi/journals/search"
 
@@ -133,10 +133,10 @@ def parse_journal_detail_text(
 
 
 def _extract_detail_page(page: Any) -> dict[str, Any]:
-    if has_visible_tencent_captcha(page):
+    if has_visible_tencent_captcha(page) or has_visible_verification_text(page):
         return {
             "error": "captcha",
-            "message": "知网正显示腾讯滑块验证码，请在浏览器窗口中手动完成验证后重试。",
+            "message": "知网正显示腾讯滑块或安全验证，请在浏览器窗口中手动完成验证后重试。",
         }
 
     # Expand "更多介绍" so ISSN, CN, and full database-inclusion records become visible.
@@ -202,10 +202,10 @@ def query_journal_index_on_page(page: Any, query: str) -> dict[str, Any]:
     try:
         page.wait_for_selector('a[href*="/knavi/detail"]', state="attached", timeout=15000)
     except Exception:  # noqa: BLE001
-        if has_visible_tencent_captcha(page):
+        if has_visible_tencent_captcha(page) or has_visible_verification_text(page):
             return {
                 "error": "captcha",
-                "message": "知网出版物检索页正显示腾讯滑块验证码，请在浏览器中手动完成验证后重试。",
+                "message": "知网出版物检索页正显示安全验证或腾讯滑块验证码，请在浏览器中手动完成验证后重试。",
             }
         return {
             "error": "not_found",

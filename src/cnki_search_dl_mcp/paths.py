@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from pathlib import Path
 
 _PROFILE_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
@@ -82,6 +83,24 @@ def get_profile_dir(
     if not _PROFILE_NAME_RE.match(name):
         raise ValueError(f"illegal profile name: {name!r}")
     return home_dir / "profiles" / name
+
+
+def is_profile_in_use(profile_dir: Path | None = None) -> bool:
+    """Detect whether a Chromium profile directory is currently locked by a running browser."""
+    target = profile_dir or get_profile_dir()
+    singleton_unix = target / "SingletonLock"
+    if sys.platform != "win32" and (singleton_unix.is_symlink() or singleton_unix.exists()):
+        return True
+
+    for rel in ("lockfile", "Default/Network/Cookies"):
+        probe = target / rel
+        if probe.exists():
+            try:
+                with open(probe, "r+b"):
+                    pass
+            except OSError:
+                return True
+    return False
 
 
 def ensure_cnki_default_profile(

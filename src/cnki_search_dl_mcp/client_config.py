@@ -81,6 +81,7 @@ def build_server_config(
     command: str | None = None,
     browser_channel: str = "auto",
     playwright_browsers_path: Path | None = None,
+    cdp_url: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Build standard MCP server config entry for `cnki-search-dl`."""
     resolved_cmd = command or _resolve_installed_cli()
@@ -97,6 +98,8 @@ def build_server_config(
         env["CNKI_DL_BROWSER"] = browser_channel
     if playwright_browsers_path is not None:
         env["PLAYWRIGHT_BROWSERS_PATH"] = str(playwright_browsers_path)
+    if cdp_url:
+        env["CNKI_CDP_URL"] = cdp_url
 
     return {
         SERVER_NAME: {
@@ -108,20 +111,19 @@ def build_server_config(
 
 
 def build_codex_toml_snippet(server_spec: dict[str, Any]) -> str:
-    cmd = str(server_spec["command"]).replace("\\", "\\\\")
+    cmd = json.dumps(str(server_spec["command"]))
     args_str = ", ".join(json.dumps(a) for a in server_spec.get("args", []))
     lines = [
         "",
         f"[mcp_servers.{SERVER_NAME}]",
-        f'command = "{cmd}"',
+        f"command = {cmd}",
         f"args = [{args_str}]",
     ]
     env = server_spec.get("env") or {}
     if env:
         lines.append(f"[mcp_servers.{SERVER_NAME}.env]")
         for k, v in env.items():
-            escaped = str(v).replace("\\", "\\\\")
-            lines.append(f'{k} = "{escaped}"')
+            lines.append(f"{k} = {json.dumps(str(v))}")
     return "\n".join(lines) + "\n"
 
 

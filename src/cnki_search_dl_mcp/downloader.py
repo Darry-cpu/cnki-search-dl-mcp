@@ -25,9 +25,9 @@ import time
 import webbrowser
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
-from .paths import get_default_out_dir, get_profile_dir
+from .paths import get_default_out_dir, get_profile_dir, is_profile_in_use
 from .quota import check_and_record_attempt
 
 MANIFEST_SCHEMA = "cnki-search-dl.manifest.v1"
@@ -38,7 +38,6 @@ PROFILE_FILES = [
     "Default/Preferences",
     "Last Version",
 ]
-ABSTRACT_RE = re.compile(r"kcms2/article/abstract\?v=")
 CNKI_ALLOWED_DOMAINS = ("kns.cnki.net", "cnki.net")
 PDF_SELECTORS = [
     "#pdfDown",
@@ -95,13 +94,8 @@ class DownloadRecord:
         return data
 
 
-def get_mcp_profile(profile_name: str | None = None) -> Path:
-    """Return the resolved CNKI profile directory (respects CNKI_MCP_HOME and config.json)."""
-    return get_profile_dir(profile_name)
-
-
 def is_valid_cnki_url(url: str) -> bool:
-    """校验链接必须属于知网官方域名（kns.cnki.net 及 *.cnki.net 官方子域名）且为摘要页路径。"""
+    """校验链接必须属于知网官方域名（kns.cnki.net 及 *.cnki.net 官方子域名）且为带 v 参数的摘要页。"""
     try:
         parsed = urlparse((url or "").strip())
     except ValueError:
@@ -112,8 +106,10 @@ def is_valid_cnki_url(url: str) -> bool:
     domain_ok = (host in CNKI_ALLOWED_DOMAINS) or host.endswith(".cnki.net")
     if not domain_ok:
         return False
-    path_and_query = f"{parsed.path}?{parsed.query}" if parsed.query else parsed.path
-    return bool(ABSTRACT_RE.search(path_and_query))
+    if not parsed.path.lower().endswith("/kcms2/article/abstract"):
+        return False
+    params = parse_qs(parsed.query, keep_blank_values=False)
+    return bool(params.get("v"))
 
 
 def is_auth_redirect_url(url: str) -> bool:
@@ -405,34 +401,8 @@ def _sqlite_hotcopy(src: Path, dst: Path, attempts: int = 3) -> bool:
     return False
 
 
-def _profile_in_use(profile_dir: Path | None = None) -> bool:
-    """同时探测 Chromium 档案根目录单例锁（lockfile / SingletonLock）与 Cookies 写锁。"""
-    target = profile_dir or get_mcp_profile()
-    singleton_unix = target / "SingletonLock"
-    if singleton_unix.is_symlink() or singleton_unix.exists():
-        if sys.platform != "win32":
-            return True
-
-    lockfile = target / "lockfile"
-    if lockfile.exists():
-        try:
-            with open(lockfile, "r+b"):
-                pass
-        except OSError:
-            return True
-
-    probe = target / "Default" / "Network" / "Cookies"
-    if probe.exists():
-        try:
-            with open(probe, "r+b"):
-                pass
-        except OSError:
-            return True
-    return False
-
-
 def prepare_profile(profile_dir: Path | None = None) -> tuple[Path, list[str]]:
-    target = profile_dir or get_mcp_profile()
+    target = profile_dir or get_profile_dir()
     tmp = Path(tempfile.mkdtemp(prefix="cnki_dl_"))
     failed: list[str] = []
     if not target.exists():
@@ -727,7 +697,7 @@ def _download_urls_on_page(
             records.append(
                 DownloadRecord(url=url, status=status, engine=engine_name, error=err_str, retryable=False)
             )
-        if i < len(urls):
+        if i < len(urls) and delay > 0:
             time.sleep(delay)
     return records
 
@@ -882,6 +852,11 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
             print("未探测到常见桌面浏览器（仍可使用系统默认 webbrowser 兜底）")
         return 0
 
+    if args.delay < 0:
+        parser.error("--delay 不能为负数")
+    if args.daily_limit is not None and args.daily_limit < 1:
+        parser.error("--daily-limit 必须为正整数（>= 1）")
+
     urls: list[str] = [u.strip() for u in args.urls if u.strip()]
     if args.file:
         urls += [
@@ -901,6 +876,8 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
         for u in bad:
             print(f"  {u}", file=sys.stderr)
         urls = [u for u in urls if is_valid_cnki_url(u)]
+    # 保序去重，避免重复下载同一篇论文并浪费配额
+    urls = list(dict.fromkeys(urls))
     if not urls:
         print("没有可用的知网官方摘要页 URL", file=sys.stderr)
         return 2
@@ -935,12 +912,12 @@ def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
     chain_names = [e["name"] for e in plan]
     print("本次浏览器尝试链：" + " → ".join(chain_names), flush=True)
 
-    mcp_profile = get_mcp_profile(args.profile)
+    mcp_profile = get_profile_dir(args.profile)
     use_temp_profile = False
     if args.cdp_url:
         profile = mcp_profile
         print(f"CDP 直连模式：{args.cdp_url}（复用现有浏览器会话，不占用档案锁）", flush=True)
-    elif _profile_in_use(mcp_profile):
+    elif is_profile_in_use(mcp_profile):
         profile, copy_failed = prepare_profile(mcp_profile)
         use_temp_profile = True
         if copy_failed:

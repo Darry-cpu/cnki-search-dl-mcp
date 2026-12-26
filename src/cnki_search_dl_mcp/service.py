@@ -114,6 +114,10 @@ class UnifiedCnkiService(McpToolService):
         if not urls:
             return "请提供至少一个知网文章摘要页 URL。"
 
+        if daily_limit is not None and daily_limit < 1:
+            return "参数 daily_limit 必须为正整数（>= 1）。"
+        safe_delay = max(0.0, float(delay))
+
         valid_urls: list[str] = []
         rejected_urls: list[str] = []
         for raw_u in urls:
@@ -124,6 +128,7 @@ class UnifiedCnkiService(McpToolService):
                 valid_urls.append(u)
             else:
                 rejected_urls.append(u)
+        valid_urls = list(dict.fromkeys(valid_urls))
 
         if not valid_urls:
             return (
@@ -190,7 +195,7 @@ class UnifiedCnkiService(McpToolService):
                 "--browser",
                 effective_browser,
                 "--delay",
-                str(delay),
+                str(safe_delay),
             ]
             if active_profile:
                 cmd += ["--profile", active_profile]

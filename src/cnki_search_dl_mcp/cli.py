@@ -25,12 +25,13 @@ from .server import create_unified_server
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
-    ensure_cnki_default_profile()
     if args.browser and args.browser != "auto":
         os.environ["CNKI_BROWSER_CHANNEL"] = args.browser
         os.environ["CNKI_DL_BROWSER"] = args.browser
     if args.cdp_url:
         os.environ["CNKI_CDP_URL"] = args.cdp_url
+    if not os.environ.get("CNKI_CDP_URL"):
+        ensure_cnki_default_profile()
     server = create_unified_server(
         transport=args.transport,
         host=args.host,
@@ -78,6 +79,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     servers = build_server_config(
         browser_channel=channel,
         playwright_browsers_path=pw_dir,
+        cdp_url=args.cdp_url,
     )
 
     if args.register_mcp or args.config_file:
@@ -166,6 +168,11 @@ def main(argv: list[str] | None = None) -> int:
         choices=["auto", "msedge", "chrome", "playwright"],
         default="auto",
         help="首选浏览器通道（默认 auto）",
+    )
+    p_setup.add_argument(
+        "--cdp-url",
+        default=None,
+        help="可选：在生成的 MCP 配置中写入 CNKI_CDP_URL（如 http://127.0.0.1:9222）",
     )
 
     args = parser.parse_args(raw_argv)

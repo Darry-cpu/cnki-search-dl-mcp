@@ -13,8 +13,13 @@ def test_is_valid_cnki_url():
         "https://kns.cnki.net/kcms2/article/abstract?v=abc123&uniplatform=NZKPT"
     )
     assert dl.is_valid_cnki_url(
+        "https://kns.cnki.net/kcms2/article/abstract?uniplatform=NZKPT&v=abc123"
+    )
+    assert dl.is_valid_cnki_url(
         "https://chn.oversea.cnki.net/kcms2/article/abstract?v=xyz"
     )
+    assert not dl.is_valid_cnki_url("https://kns.cnki.net/kcms2/article/abstract?uniplatform=NZKPT")
+    assert not dl.is_valid_cnki_url("https://kns.cnki.net/kcms2/article/abstract?v=")
     assert not dl.is_valid_cnki_url("https://evil.example.com/kcms2/article/abstract?v=1")
     assert not dl.is_valid_cnki_url("https://fake-cnki.net/kcms2/article/abstract?v=1")
     assert not dl.is_valid_cnki_url("https://kns.cnki.net/other/path")
@@ -104,10 +109,10 @@ def test_multi_engine_retry_preserves_permanent_failures(tmp_path: Path, monkeyp
     with (
         patch("cnki_search_dl_mcp.downloader.detect_desktop_browsers", return_value={"msedge": Path("/edge")}),
         patch("cnki_search_dl_mcp.downloader.ensure_browser_path", return_value=tmp_path),
-        patch("cnki_search_dl_mcp.downloader._profile_in_use", return_value=False),
+        patch("cnki_search_dl_mcp.downloader.is_profile_in_use", return_value=False),
         patch("cnki_search_dl_mcp.downloader._try_download_batch_with_engine", side_effect=fake_try),
     ):
-        rc = dl.main([u1, u2, "--out", str(out_dir), "--delay", "0"])
+        rc = dl.main([u1, u2, u2, "--out", str(out_dir), "--delay", "0"])
 
     # u2 succeeded, u1 permanently failed -> partial success (rc=1), manifest + failed_urls.txt written!
     assert rc == 1

@@ -4,8 +4,10 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from cnki_search_dl_mcp import downloader as dl
-from cnki_search_dl_mcp.quota import check_and_record_attempt, get_today_usage
+from cnki_search_dl_mcp.quota import check_and_record_attempt, get_today_usage, resolve_daily_limit
 
 
 def test_is_auth_redirect_url_classification():
@@ -38,6 +40,11 @@ def test_quota_soft_warning_and_optional_hard_limit(tmp_path: Path, monkeypatch)
 
     _, count = get_today_usage(cnki_home=tmp_path)
     assert count == 3
+
+    with pytest.raises(ValueError):
+        resolve_daily_limit(0)
+    with pytest.raises(ValueError):
+        resolve_daily_limit(-5)
 
 
 def test_manifest_and_failed_urls_lifecycle(tmp_path: Path):

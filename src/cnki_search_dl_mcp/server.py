@@ -85,4 +85,4 @@ def create_unified_server(
     return server
 
 
-__all__ = ["create_unified_server", "SUPPORTED_TRANSPORTS"]
+__all__ = ["SUPPORTED_TRANSPORTS", "create_unified_server"]
