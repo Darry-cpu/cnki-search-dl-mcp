@@ -15,7 +15,12 @@ from typing import Any
 
 from .downloader import detect_desktop_browsers, ensure_browser_path
 from .paths import get_cnki_home, get_profile_dir, is_profile_in_use
-from .quota import get_today_usage, resolve_daily_limit, resolve_warning_threshold
+from .quota import (
+    get_today_usage,
+    resolve_batch_limit,
+    resolve_daily_limit,
+    resolve_warning_threshold,
+)
 
 TEMP_PREFIX = "cnki_dl_"
 
@@ -117,12 +122,20 @@ def classify_processes(
     def cmd(p: dict[str, Any]) -> str:
         return (p.get("CommandLine") or "").lower()
 
-    servers = {
-        pid
-        for pid, p in by_pid.items()
-        if ("cnki-mcp" in cmd(p) or "cnki-search-dl-mcp" in cmd(p) or "cnki_search_dl_mcp" in cmd(p))
-        and re.search(r"\bserve\b", cmd(p))
-    }
+    def _is_own_server(cmdline: str) -> bool:
+        return (
+            "cnki-search-dl-mcp" in cmdline or "cnki_search_dl_mcp" in cmdline
+        ) and bool(re.search(r"\bserve\b", cmdline))
+
+    def _is_legacy_cnki_mcp_server(cmdline: str) -> bool:
+        if _is_own_server(cmdline):
+            return False
+        return (
+            "cnki-mcp" in cmdline or "cnki_mcp" in cmdline
+        ) and bool(re.search(r"\bserve\b", cmdline))
+
+    servers = {pid for pid, p in by_pid.items() if _is_own_server(cmd(p))}
+    legacy_servers = {pid for pid, p in by_pid.items() if _is_legacy_cnki_mcp_server(cmd(p))}
     drivers = {
         pid
         for pid, p in by_pid.items()
@@ -132,7 +145,7 @@ def classify_processes(
         pid
         for pid, p in by_pid.items()
         if any(b in cmd(p) for b in ("chrome", "chromium", "msedge", "microsoft edge", "microsoft-edge"))
-        and (".cnki-mcp" in cmd(p) or (home_marker and home_marker in cmd(p)))
+        and bool(home_marker and home_marker in cmd(p))
         and "--type=" not in cmd(p)
     }
 
@@ -141,7 +154,7 @@ def classify_processes(
         cur = pid
         while cur and cur not in seen:
             seen.add(cur)
-            if cur in servers or cur in drivers:
+            if cur in servers or cur in legacy_servers or cur in drivers:
                 return True
             parent = by_pid.get(cur, {}).get("ParentProcessId")
             cur = int(parent) if parent else 0
@@ -184,6 +197,7 @@ def classify_processes(
 
     return {
         "servers": sorted(servers),
+        "legacy_servers": sorted(legacy_servers),
         "drivers": sorted(drivers),
         "chrome_main": sorted(chrome_main),
         "live_chrome": sorted(live_chrome),
@@ -263,18 +277,23 @@ def run_diagnostics(
     lines.append("== 2. 服务实例与浏览器进程 ==")
     if info["servers"]:
         insts = info["instances"]
-        lines.append(f"  服务实例 {len(insts)} 个；Playwright 驱动：{info['drivers'] or '无'}")
+        lines.append(f"  cnki-search-dl-mcp 服务实例 {len(insts)} 个；Playwright 驱动：{info['drivers'] or '无'}")
         for d in insts:
             lines.append(f"    root={d['root']} 进程={d['members']} 启动时间={d['created']}")
         if len(insts) > 1:
             fixable_issues += 1
-            lines.append(f"  ⚠ 存在 {len(insts)} 个并存实例（多余 {len(info['mcp_dup'])} 个），可能导致争抢档案锁")
+            lines.append(f"  ⚠ 存在 {len(insts)} 个并存的 cnki-search-dl-mcp 实例（多余 {len(info['mcp_dup'])} 个），可能导致争抢档案锁")
         if info["live_chrome"]:
             lines.append(f"  活链浏览器主进程：{info['live_chrome']}（--fix 不会误杀）")
         else:
             lines.append("  ℹ 当前无活跃检索浏览器（待命或已 logout 释放档案）")
     else:
-        lines.append("  ℹ 当前未检测到运行中的服务进程")
+        lines.append("  ℹ 当前未检测到运行中的 cnki-search-dl-mcp 服务进程")
+    if info["legacy_servers"]:
+        lines.append(
+            f"  ℹ 检测到旧版 cnki-mcp 进程 {info['legacy_servers']}（--fix 不会终止旧版服务；"
+            "建议在 AI 客户端配置中仅保留 cnki-search-dl 一条）"
+        )
 
     lines.append("== 3. 孤儿浏览器 ==")
     if not info["orphans"]:
@@ -299,10 +318,12 @@ def run_diagnostics(
     )
     today_date, today_used = get_today_usage()
     warn_th = resolve_warning_threshold()
+    batch_lim = resolve_batch_limit()
     hard_lim = resolve_daily_limit()
-    lim_desc = f"硬上限 {hard_lim} 次" if hard_lim is not None else "未设硬上限（默认仅软提醒）"
-    warn_desc = f"软提醒阈值 {warn_th} 次" if warn_th is not None else "已关闭软提醒"
-    lines.append(f"  今日（{today_date}）本地下载尝试：{today_used} 次（{warn_desc}；{lim_desc}）")
+    lines.append(
+        f"  今日（{today_date}）本地下载尝试：{today_used} 次"
+        f"（软提醒阈值 {warn_th} 次；单批硬上限 {batch_lim} 篇；单日硬上限 {hard_lim} 次）"
+    )
 
     if fix:
         lines.append("\n== 执行清理 ==")

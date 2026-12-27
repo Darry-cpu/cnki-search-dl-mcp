@@ -2,6 +2,26 @@
 
 All notable changes to `cnki-search-dl-mcp` are documented in this file.
 
+## [0.4.0] - 2026-12-27
+
+### Changed & Fixed
+- **Stop entire batch immediately on first captcha / rate limit / auth block**:
+  - In `downloader.py`, hitting the first `captcha_blocked`, `rate_limited`, or `auth_required` immediately aborts the remaining batch (recording unattempted URLs as `skipped_after_block` in `download_manifest.json` and `failed_urls.txt`).
+  - Browser engine fallback now only triggers when an engine fails to launch/connect, never retrying blocked downloads across Playwright / Edge / Chrome.
+  - Separated `rate_limited`, `permission_denied`, `no_download_button`, and `download_failed` from `captcha_blocked` so missing permissions or absent download buttons are never misclassified as captcha.
+  - Changed `download_papers(open_in_desktop_on_block=...)` default to `False`; when explicitly enabled, desktop tab opening is capped at 5 tabs with a 0.5s interval.
+- **Default hard download brakes & process-wide shared rate limiter**:
+  - Enforced default single-batch hard limit (`500`, `CNKI_BATCH_LIMIT` / `--batch-limit`) and daily hard limit (`3000`, `CNKI_DAILY_LIMIT` / `--daily-limit`, keeping the soft warning at `100`), stopping immediately upon reaching either cap.
+  - Added a thread-safe monotonic `GlobalRateLimiter` (`CNKI_RATE_LIMIT_RPS`, default `1.0` req/s) and patched upstream `cnki_mcp.core.ratelimit.RateLimiter` in memory so every call shares one process-wide limiter instead of instantiating a fresh no-op limiter each time.
+- **Isolated from legacy `cnki-mcp`**:
+  - Changed default profile home directory to `~/.cnki-search-dl-mcp` (still respecting `CNKI_MCP_HOME`) so it does not collide with legacy `~/.cnki-mcp/profiles/default`.
+  - Scoped `preflight.py` (`check-status(fix=true)` / `doctor --fix`) strictly to `cnki-search-dl-mcp` instances and its own profile directory; legacy `cnki-mcp` servers and their child browsers are never terminated.
+  - Updated `client_config.py` `merge_mcp_config()` to remove conflicting legacy `cnki-mcp` / `cnki-dl` entries so only one CNKI MCP entry remains in client configs.
+  - Updated `skill/SKILL.md` so AI runs read-only `check-status()` on timeouts instead of auto-running `check-status(fix=true)`, and aligned all download/captcha/journal instructions with code behavior.
+- **Strict journal lookup & year-qualified indexing tags**:
+  - `check-journal-index` no longer guesses the first search result when no exact match exists; it returns `exact_match=False`, `match_label="非精确匹配"`, and `candidates` for user confirmation.
+  - Indexing tags in `indexed_in` / `indexed_details` now carry explicit year/edition qualifiers extracted from CNKI's inclusion records (or explicitly mark `未标明年份` when only undated badges are shown), and avoid substring false positives from `中文社会科学引文索引` → `SCI`.
+
 ## [0.3.1] - 2026-12-27
 
 ### Fixed

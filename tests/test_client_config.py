@@ -53,3 +53,27 @@ def test_build_codex_toml_snippet():
     toml_txt = build_codex_toml_snippet(servers[SERVER_NAME])
     assert f"[mcp_servers.{SERVER_NAME}]" in toml_txt
     assert 'CNKI_BROWSER_CHANNEL = "chrome"' in toml_txt
+
+
+def test_merge_mcp_config_removes_legacy_cnki_entries_keeps_single_entry(tmp_path: Path):
+    cfg = tmp_path / "mcp_config.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "cnki-mcp": {"command": "cnki-mcp", "args": ["serve"]},
+                    "cnki-dl": {"command": "python", "args": ["-m", "cnki_downloader.server"]},
+                    "other": {"command": "echo"},
+                }
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    servers = build_server_config(command="cnki-search-dl-mcp")
+    status, notes = merge_mcp_config(cfg, servers)
+    assert status == "updated"
+    assert any("已移除旧版冲突条目" in n for n in notes)
+
+    data = json.loads(cfg.read_text(encoding="utf-8"))
+    assert set(data["mcpServers"].keys()) == {"other", SERVER_NAME}

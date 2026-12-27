@@ -4,8 +4,8 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from cnki_search_dl_mcp.paths import get_profile_dir
-from cnki_search_dl_mcp.preflight import run_diagnostics
+from cnki_search_dl_mcp.paths import DEFAULT_CNKI_HOME_DIRNAME, get_cnki_home, get_profile_dir
+from cnki_search_dl_mcp.preflight import classify_processes, run_diagnostics
 from cnki_search_dl_mcp.runtime import (
     DesktopAwareRuntime,
     choose_default_browser_channel,
@@ -112,6 +112,7 @@ def test_download_papers_blocks_cli_injection_and_uses_temp_file(tmp_path: Path,
     worker.close.assert_called_once()
     called_cmd = mock_run.call_args[0][0]
     assert "--browser-exe" not in called_cmd
+    assert "--open-in-desktop" not in called_cmd
     assert "--file" in called_cmd
     assert "--profile" in called_cmd and "school" in called_cmd
     assert captured_file_content == ["https://kns.cnki.net/kcms2/article/abstract?v=safe123\n"]
@@ -213,3 +214,82 @@ def test_preflight_fix_does_not_mask_missing_cookies_and_honors_cdp(tmp_path: Pa
         rc_cdp, report_cdp = run_diagnostics(fix=False)
     assert rc_cdp == 0
     assert "CDP 直连模式" in report_cdp
+
+
+def test_preflight_fix_never_kills_legacy_cnki_mcp_or_its_browser(tmp_path: Path, monkeypatch):
+    """回归测试 3（fix 不动旧服务）：新旧档案隔离；doctor --fix / check-status(fix=true) 绝不杀旧版 cnki-mcp 及其浏览器。"""
+    monkeypatch.delenv("CNKI_MCP_HOME", raising=False)
+    assert get_cnki_home().name == DEFAULT_CNKI_HOME_DIRNAME == ".cnki-search-dl-mcp"
+
+    own_home = tmp_path / ".cnki-search-dl-mcp"
+    legacy_home = tmp_path / ".cnki-mcp"
+    monkeypatch.setenv("CNKI_MCP_HOME", str(own_home))
+    (own_home / "profiles" / "default" / "Default" / "Network").mkdir(parents=True)
+    (own_home / "profiles" / "default" / "Default" / "Network" / "Cookies").write_bytes(b"ok")
+
+    fake_procs = [
+        # 旧版 cnki-mcp 服务及其活链浏览器（绝对不可被杀）
+        {
+            "ProcessId": 1001,
+            "ParentProcessId": 10,
+            "Name": "cnki-mcp.exe",
+            "CreationDate": "/Date(1700000000000)/",
+            "CommandLine": "cnki-mcp serve --transport stdio",
+        },
+        {
+            "ProcessId": 1002,
+            "ParentProcessId": 1001,
+            "Name": "msedge.exe",
+            "CreationDate": "/Date(1700000001000)/",
+            "CommandLine": f'msedge.exe --user-data-dir="{legacy_home / "profiles" / "default"}"',
+        },
+        # 新版 cnki-search-dl-mcp 的旧重复实例（应被清理）与当前实例（应保留）
+        {
+            "ProcessId": 2001,
+            "ParentProcessId": 10,
+            "Name": "cnki-search-dl-mcp.exe",
+            "CreationDate": "/Date(1700000002000)/",
+            "CommandLine": "cnki-search-dl-mcp serve --transport stdio",
+        },
+        {
+            "ProcessId": 2002,
+            "ParentProcessId": 10,
+            "Name": "cnki-search-dl-mcp.exe",
+            "CreationDate": "/Date(1700000003000)/",
+            "CommandLine": "cnki-search-dl-mcp serve --transport stdio",
+        },
+        # 指向新版独立档案的孤儿浏览器（应被清理）
+        {
+            "ProcessId": 3001,
+            "ParentProcessId": 99999,
+            "Name": "msedge.exe",
+            "CreationDate": "/Date(1700000004000)/",
+            "CommandLine": f'msedge.exe --user-data-dir="{own_home / "profiles" / "default"}"',
+        },
+    ]
+
+    killed_pids: list[int] = []
+
+    def fake_kill(pid: int) -> bool:
+        killed_pids.append(pid)
+        return True
+
+    with (
+        patch("cnki_search_dl_mcp.preflight.load_processes", return_value=fake_procs),
+        patch("cnki_search_dl_mcp.preflight.detect_desktop_browsers", return_value={"msedge": Path("/edge")}),
+        patch("cnki_search_dl_mcp.preflight.ensure_browser_path", return_value=None),
+        patch("cnki_search_dl_mcp.preflight.kill_pid", side_effect=fake_kill),
+    ):
+        rc, report = run_diagnostics(fix=True, current_pid=2002)
+
+    assert rc == 0
+    assert sorted(killed_pids) == [2001, 3001]
+    assert 1001 not in killed_pids
+    assert 1002 not in killed_pids
+    assert "不会终止旧版服务" in report
+
+    # 即使显式把 CNKI_MCP_HOME 指回旧目录，classify_processes 仍保护旧版 cnki-mcp 及其子浏览器
+    info_shared = classify_processes(fake_procs, current_pid=2002, cnki_home=legacy_home)
+    assert 1001 in info_shared["legacy_servers"]
+    assert 1001 not in info_shared["mcp_dup"]
+    assert 1002 not in info_shared["orphans"]

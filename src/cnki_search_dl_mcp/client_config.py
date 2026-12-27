@@ -9,6 +9,29 @@ from pathlib import Path
 from typing import Any
 
 SERVER_NAME = "cnki-search-dl"
+LEGACY_SERVER_NAMES = frozenset({"cnki-mcp", "cnki-dl"})
+
+
+def _is_legacy_cnki_entry(name: str, spec: Any) -> bool:
+    """Detect legacy `cnki-mcp` / `cnki-dl` entries so client config keeps only one CNKI server."""
+    if name == SERVER_NAME:
+        return False
+    lower_name = name.strip().lower()
+    if lower_name in LEGACY_SERVER_NAMES:
+        return True
+    if not isinstance(spec, dict):
+        return False
+    cmd_val = str(spec.get("command") or "").strip()
+    cmd_base = Path(cmd_val).name.lower() if cmd_val else ""
+    if cmd_base in {"cnki-mcp", "cnki-mcp.exe", "cnki-dl", "cnki-dl.exe"}:
+        return True
+    raw_args = spec.get("args")
+    if isinstance(raw_args, list):
+        joined = " ".join(str(a) for a in raw_args).lower()
+        if "cnki_search_dl_mcp" not in joined and "cnki-search-dl-mcp" not in joined:
+            if "cnki_mcp" in joined or "cnki-mcp" in joined or "cnki_downloader" in joined:
+                return True
+    return False
 
 
 def _backup_once(path: Path) -> Path:
@@ -207,6 +230,12 @@ def merge_mcp_config(
     elif not isinstance(mcp_servers, dict):
         return "error", [f"{top_key} 字段非对象类型，已跳过：{config_path}"]
 
+    removed_legacy: list[str] = []
+    for existing_name in list(mcp_servers.keys()):
+        if _is_legacy_cnki_entry(existing_name, mcp_servers.get(existing_name)):
+            del mcp_servers[existing_name]
+            removed_legacy.append(existing_name)
+
     added: list[str] = []
     skipped: list[str] = []
     for name, spec in servers.items():
@@ -221,7 +250,7 @@ def merge_mcp_config(
             mcp_servers[name] = spec
         added.append(name)
 
-    if not added:
+    if not added and not removed_legacy:
         return "skipped", [f"已存在 {', '.join(skipped)}，保留原配置（加 --force-overwrite 可替换）"]
 
     config_path.parent.mkdir(parents=True, exist_ok=True)
@@ -229,9 +258,13 @@ def merge_mcp_config(
         _backup_once(config_path)
     config_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    notes = [f"已写入 {top_key}：{', '.join(added)}"]
+    notes: list[str] = []
+    if added:
+        notes.append(f"已写入 {top_key}：{', '.join(added)}")
     if skipped:
         notes.append(f"已保留原有：{', '.join(skipped)}")
+    if removed_legacy:
+        notes.append(f"已移除旧版冲突条目（客户端仅保留一个知网入口）：{', '.join(removed_legacy)}")
     return "updated", notes
 
 
@@ -239,9 +272,10 @@ def print_config_snippets(servers: dict[str, dict[str, Any]]) -> None:
     """Print copy-pasteable config snippets for all major MCP clients."""
     mimo = {k: {**v, "enabled": True} for k, v in servers.items()}
     print("\n== 通用 JSON 片段（Claude Desktop / Claude Code / Cursor / Windsurf / Antigravity / Gemini CLI / Cline）==")
+    print("（提示：若原有配置中含旧版 cnki-mcp 或 cnki-dl 条目，请一并删除，客户端中只保留 cnki-search-dl 一个条目）")
     print(json.dumps({"mcpServers": servers}, indent=2, ensure_ascii=False))
     print('\n== MiMo Desktop / MiMoCode 片段（并入 "mcp" 键下）==')
     print(json.dumps({"mcp": mimo}, indent=2, ensure_ascii=False))
     if SERVER_NAME in servers:
-        print("\n== Codex 片段（追加到 ~/.codex/config.toml）==")
+        print("\n== Codex 片段（追加到 ~/.codex/config.toml，并删除旧的 [mcp_servers.cnki-mcp]）==")
         print(build_codex_toml_snippet(servers[SERVER_NAME]))

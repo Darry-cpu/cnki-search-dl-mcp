@@ -30,4 +30,4 @@ jobs:
       - name: Build wheel and audit package contents
         run: |
           python -m build --no-isolation
-          python -c "import glob, zipfile; wheels = glob.glob('dist/*.whl'); assert len(wheels) == 1, wheels; zf = zipfile.ZipFile(wheels[0]); names = zf.namelist(); zf.close(); assert 'cnki_search_dl_mcp/server.py' in names, names; bad = [n for n in names if n.startswith('tests/') or '.cnki-mcp' in n or n.endswith('.bak')]; assert not bad, bad; print('Wheel OK:', wheels[0], len(names), 'entries')"
+          python -c "import glob, zipfile; wheels = glob.glob('dist/*.whl'); assert len(wheels) == 1, wheels; zf = zipfile.ZipFile(wheels[0]); names = zf.namelist(); zf.close(); assert 'cnki_search_dl_mcp/server.py' in names, names; bad = [n for n in names if n.startswith('tests/') or '.cnki-mcp' in n or '.cnki-search-dl-mcp' in n or n.endswith('.bak')]; assert not bad, bad; print('Wheel OK:', wheels[0], len(names), 'entries')"

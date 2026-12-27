@@ -82,43 +82,145 @@ def test_validate_downloaded_file_checks_magic_and_cleans_fake_pdf(tmp_path: Pat
     assert not empty.exists()
 
 
-def test_multi_engine_retry_preserves_permanent_failures(tmp_path: Path, monkeypatch):
+def test_engine_fallback_only_on_launch_error(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("CNKI_MCP_HOME", str(tmp_path))
     u1 = "https://kns.cnki.net/kcms2/article/abstract?v=cajonly"
-    u2 = "https://kns.cnki.net/kcms2/article/abstract?v=riskthenok"
+    u2 = "https://kns.cnki.net/kcms2/article/abstract?v=okpaper"
     out_dir = tmp_path / "out"
     saved_pdf = out_dir / "ok.pdf"
+    called_engines: list[str] = []
 
     def fake_try(engine, urls, out_dir, profile, delay, file_format="pdf", **kwargs):
+        called_engines.append(engine["kind"])
         if engine["kind"] == "playwright":
-            return [
-                dl.DownloadRecord(url=u1, status="caj_only", engine=engine["name"], error="仅提供 CAJ", retryable=False),
-                dl.DownloadRecord(url=u2, status="captcha_blocked", engine=engine["name"], error="命中风控", retryable=True),
-            ]
+            raise RuntimeError("Playwright Chromium executable missing")
         saved_pdf.write_bytes(b"%PDF-1.7\nok")
         return [
+            dl.DownloadRecord(url=u1, status="caj_only", engine=engine["name"], error="仅提供 CAJ", retryable=False),
             dl.DownloadRecord(
                 url=u2,
                 status="success",
                 path=str(saved_pdf),
                 size_bytes=saved_pdf.stat().st_size,
                 engine=engine["name"],
-            )
+            ),
         ]
 
     with (
-        patch("cnki_search_dl_mcp.downloader.detect_desktop_browsers", return_value={"msedge": Path("/edge")}),
+        patch(
+            "cnki_search_dl_mcp.downloader.detect_desktop_browsers",
+            return_value={"msedge": Path("/edge"), "chrome": Path("/chrome")},
+        ),
         patch("cnki_search_dl_mcp.downloader.ensure_browser_path", return_value=tmp_path),
         patch("cnki_search_dl_mcp.downloader.is_profile_in_use", return_value=False),
         patch("cnki_search_dl_mcp.downloader._try_download_batch_with_engine", side_effect=fake_try),
     ):
         rc = dl.main([u1, u2, u2, "--out", str(out_dir), "--delay", "0"])
 
-    # u2 succeeded, u1 permanently failed -> partial success (rc=1), manifest + failed_urls.txt written!
+    # Playwright failed to launch -> fell back to msedge -> never retried on chrome
+    assert called_engines == ["playwright", "channel"]
     assert rc == 1
     assert (out_dir / "download_manifest.json").is_file()
     failed_txt = (out_dir / "failed_urls.txt").read_text(encoding="utf-8")
     assert u1 in failed_txt and u2 not in failed_txt
+
+
+def test_stop_batch_immediately_on_first_captcha_no_retry_no_desktop_open(tmp_path: Path, monkeypatch):
+    """回归测试 1（撞码即停）：首篇遇验证码/频控/未登录即整批停止，不继续请求、不切浏览器重试、默认不开桌面标签页。"""
+    import json
+    from unittest.mock import MagicMock
+
+    monkeypatch.setenv("CNKI_MCP_HOME", str(tmp_path))
+    u1 = "https://kns.cnki.net/kcms2/article/abstract?v=p1"
+    u2 = "https://kns.cnki.net/kcms2/article/abstract?v=p2"
+    u3 = "https://kns.cnki.net/kcms2/article/abstract?v=p3"
+    u4 = "https://kns.cnki.net/kcms2/article/abstract?v=p4"
+    out_dir = tmp_path / "out"
+    out_dir.mkdir(parents=True)
+    pdf1 = out_dir / "p1.pdf"
+    pdf1.write_bytes(b"%PDF-1.7\np1")
+
+    attempted_urls: list[str] = []
+    engine_calls: list[str] = []
+
+    def fake_download_one(page, url, out_d, *, file_format="pdf"):
+        attempted_urls.append(url)
+        if url == u1:
+            return pdf1
+        if url == u2:
+            raise dl.RiskControlError("检测到腾讯滑块验证码")
+        raise AssertionError(f"Should never request {url} after captcha!")
+
+    def fake_try(engine, urls, out_dir, profile, delay, file_format="pdf", **kwargs):
+        engine_calls.append(engine["name"])
+        return dl._download_urls_on_page(
+            MagicMock(),
+            engine["name"],
+            urls,
+            out_dir,
+            delay=0,
+            file_format=file_format,
+            batch_limit=kwargs.get("batch_limit"),
+            daily_limit=kwargs.get("daily_limit"),
+        )
+
+    with (
+        patch(
+            "cnki_search_dl_mcp.downloader.detect_desktop_browsers",
+            return_value={"msedge": Path("/edge"), "chrome": Path("/chrome")},
+        ),
+        patch("cnki_search_dl_mcp.downloader.ensure_browser_path", return_value=tmp_path),
+        patch("cnki_search_dl_mcp.downloader.is_profile_in_use", return_value=False),
+        patch("cnki_search_dl_mcp.downloader.acquire_rate_limit", return_value=0.0),
+        patch("cnki_search_dl_mcp.downloader.download_one", side_effect=fake_download_one),
+        patch("cnki_search_dl_mcp.downloader._try_download_batch_with_engine", side_effect=fake_try),
+        patch("cnki_search_dl_mcp.downloader.open_urls_in_desktop_browser") as mock_open_desktop,
+    ):
+        rc = dl.main([u1, u2, u3, u4, "--out", str(out_dir), "--delay", "0"])
+
+    # 1) 仅请求了 u1 和 u2，u3/u4 绝未发起请求
+    assert attempted_urls == [u1, u2]
+    # 2) 仅启动了一个浏览器引擎，绝未切 Edge/Chrome 重试
+    assert len(engine_calls) == 1
+    # 3) 默认不自动打开桌面浏览器标签页
+    mock_open_desktop.assert_not_called()
+    assert rc == 1
+
+    manifest = json.loads((out_dir / "download_manifest.json").read_text(encoding="utf-8"))
+    statuses = [item["status"] for item in manifest["items"]]
+    assert statuses == ["success", "captcha_blocked", "skipped_after_block", "skipped_after_block"]
+    failed_txt = (out_dir / "failed_urls.txt").read_text(encoding="utf-8")
+    assert u1 not in failed_txt and u2 in failed_txt and u3 in failed_txt and u4 in failed_txt
+
+
+def test_permission_denied_and_no_download_button_classified_separately(tmp_path: Path, monkeypatch):
+    """权限不足和无下载按钮单独分类，不误记为 captcha_blocked，且不阻断其他正常篇目。"""
+    from unittest.mock import MagicMock
+
+    monkeypatch.setenv("CNKI_MCP_HOME", str(tmp_path))
+    u1 = "https://kns.cnki.net/kcms2/article/abstract?v=noperm"
+    u2 = "https://kns.cnki.net/kcms2/article/abstract?v=nobtn"
+    u3 = "https://kns.cnki.net/kcms2/article/abstract?v=ok"
+    pdf3 = tmp_path / "ok.pdf"
+    pdf3.write_bytes(b"%PDF-1.7\nok")
+
+    def fake_dl(page, url, out_d, *, file_format="pdf"):
+        if url == u1:
+            raise dl.PermissionDeniedError("机构未订购该库")
+        if url == u2:
+            raise dl.NoDownloadButtonError("未找到 PDF 下载按钮")
+        return pdf3
+
+    with (
+        patch("cnki_search_dl_mcp.downloader.acquire_rate_limit", return_value=0.0),
+        patch("cnki_search_dl_mcp.downloader.download_one", side_effect=fake_dl),
+    ):
+        recs = dl._download_urls_on_page(
+            MagicMock(), "桌面 msedge", [u1, u2, u3], tmp_path, delay=0, file_format="pdf"
+        )
+
+    assert [r.status for r in recs] == ["permission_denied", "no_download_button", "success"]
+    assert all(not r.retryable for r in recs)
 
 
 def test_ensure_browser_path_returns_none_on_revision_mismatch(tmp_path: Path, monkeypatch):

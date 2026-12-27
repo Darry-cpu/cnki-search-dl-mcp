@@ -17,6 +17,7 @@ from .downloader import ensure_browser_path, is_valid_cnki_url
 from .journal_index import query_journal_index_on_page
 from .paths import ensure_cnki_default_profile, sync_upstream_cnki_config
 from .preflight import run_diagnostics
+from .quota import acquire_rate_limit, install_upstream_rate_limiter
 from .runtime import DesktopAwareRuntime, restore_browser_window
 
 DOWNLOAD_TIMEOUT_SECONDS = 3600
@@ -31,6 +32,7 @@ class UnifiedCnkiService(McpToolService):
         worker: BrowserWorker | None = None,
         cache: SearchResultCache | None = None,
     ) -> None:
+        install_upstream_rate_limiter()
         if os.environ.get("CNKI_CDP_URL"):
             sync_upstream_cnki_config()
         else:
@@ -76,12 +78,30 @@ class UnifiedCnkiService(McpToolService):
         restore_browser_window()
         return {"success": True, "profile": resolved_profile}
 
+    def list_journal(
+        self,
+        issn: str,
+        year: int,
+        vol: int | str,
+    ) -> dict[str, Any]:
+        """List complete metadata for one journal issue (throttled by the global shared rate limiter)."""
+        acquire_rate_limit()
+        return super().list_journal(issn=issn, year=year, vol=vol)
+
+    def search_issn(self, journal: str) -> dict[str, str]:
+        """Resolve an exact journal name to its canonical name and ISSN (globally rate-limited)."""
+        acquire_rate_limit()
+        return super().search_issn(journal=journal)
+
     def check_journal_index(self, query: str) -> dict[str, Any]:
-        """Query a journal's CNKI indexing databases (北大核心/CSSCI/CSCD/SCI/EI) and impact factors.
+        """Query a journal's CNKI indexing databases (with year scopes) and impact factors.
+
+        Returns a clearly labeled candidate list (`非精确匹配`) instead of guessing when no exact match exists.
 
         Args:
             query: Journal name (e.g. "法学研究"), ISSN, CN number, or `navi.cnki.net/knavi/detail` URL.
         """
+        acquire_rate_limit()
         return self.worker.call(lambda page: query_journal_index_on_page(page, query))
 
     def download_papers(
@@ -92,12 +112,12 @@ class UnifiedCnkiService(McpToolService):
         browser: str | None = None,
         cdp_url: str | None = None,
         delay: float = 4.0,
+        batch_limit: int | None = None,
         daily_limit: int | None = None,
-        disable_daily_limit: bool = False,
-        open_in_desktop_on_block: bool = True,
+        open_in_desktop_on_block: bool = False,
         auto_release_lock: bool = True,
     ) -> str:
-        """Download CNKI article PDF/CAJ files with automatic lock release, manifest/resume output, and multi-browser fallback.
+        """Download CNKI article PDF/CAJ files with stop-on-first-block safety, hard limits, and manifest resume.
 
         Args:
             urls: List of official CNKI article abstract URLs (kns.cnki.net / *.cnki.net).
@@ -106,14 +126,16 @@ class UnifiedCnkiService(McpToolService):
             browser: Preferred browser (auto / msedge / chrome / playwright / system).
             cdp_url: Optional CDP endpoint (e.g. http://127.0.0.1:9222) to reuse an already-open Chrome.
             delay: Delay in seconds between downloads (default 4.0).
-            daily_limit: Optional local daily attempt hard limit (default unset; soft warning at 100 attempts).
-            disable_daily_limit: Temporarily bypass configured CNKI_DAILY_LIMIT while still recording attempts.
-            open_in_desktop_on_block: Open blocked URLs in desktop browser if automation hits captcha.
+            batch_limit: Single-batch hard limit (default 500; also via CNKI_BATCH_LIMIT).
+            daily_limit: Local daily attempt hard limit (default 3000; also via CNKI_DAILY_LIMIT; soft warn at 100).
+            open_in_desktop_on_block: Explicitly open blocked URLs in desktop browser (default False; capped at 5 tabs).
             auto_release_lock: Automatically close the active search browser before downloading (ignored in CDP mode).
         """
         if not urls:
             return "请提供至少一个知网文章摘要页 URL。"
 
+        if batch_limit is not None and batch_limit < 1:
+            return "参数 batch_limit 必须为正整数（>= 1）。"
         if daily_limit is not None and daily_limit < 1:
             return "参数 daily_limit 必须为正整数（>= 1）。"
         safe_delay = max(0.0, float(delay))
@@ -203,10 +225,10 @@ class UnifiedCnkiService(McpToolService):
                 cmd += ["--out", out_dir]
             if effective_cdp:
                 cmd += ["--cdp-url", effective_cdp]
+            if batch_limit is not None:
+                cmd += ["--batch-limit", str(batch_limit)]
             if daily_limit is not None:
                 cmd += ["--daily-limit", str(daily_limit)]
-            if disable_daily_limit:
-                cmd += ["--no-daily-limit"]
             if open_in_desktop_on_block:
                 cmd += ["--open-in-desktop"]
 
@@ -256,9 +278,9 @@ class UnifiedCnkiService(McpToolService):
         if proc.returncode == 0:
             prefix = "全部下载成功。"
         elif proc.returncode == 1:
-            prefix = "部分下载成功（其余已按风控回退策略处理）。"
+            prefix = "部分下载成功（其余已按安全策略中止或标记，请查看清单与 failed_urls.txt）。"
         else:
-            prefix = "下载未自动完成（请查看下方原因，若已转交桌面浏览器请完成验证后归入目标目录）。"
+            prefix = "下载未自动完成（遇到验证码、频控、未登录或上限已立即停止，请查看下方状态详情）。"
         body = f"{prefix}\n{report}" if report else prefix
         return f"{released_note}{rejected_note}{body}"
 

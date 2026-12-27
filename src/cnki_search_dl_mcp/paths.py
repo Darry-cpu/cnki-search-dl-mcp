@@ -8,13 +8,18 @@ import sys
 from pathlib import Path
 
 _PROFILE_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+DEFAULT_CNKI_HOME_DIRNAME = ".cnki-search-dl-mcp"
 
 
 def get_cnki_home(cnki_home: Path | None = None) -> Path:
-    """Return the CNKI profile root directory dynamically (respects CNKI_MCP_HOME)."""
+    """Return the isolated CNKI profile root directory dynamically (respects CNKI_MCP_HOME).
+
+    Defaults to `~/.cnki-search-dl-mcp` so it does not collide with legacy `cnki-mcp`
+    (`~/.cnki-mcp/profiles/default`).
+    """
     if cnki_home is not None:
         return cnki_home
-    return Path(os.environ.get("CNKI_MCP_HOME") or (Path.home() / ".cnki-mcp"))
+    return Path(os.environ.get("CNKI_MCP_HOME") or (Path.home() / DEFAULT_CNKI_HOME_DIRNAME))
 
 
 def get_default_out_dir() -> Path:

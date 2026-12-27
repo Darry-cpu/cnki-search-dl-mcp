@@ -15,19 +15,21 @@
    - 检索与元数据：`easy-search`、`advanced-search`、`get-info-from-url`、`get-info-by-detail`、`list-journal`、`search-issn`、`check-journal-index`（查北大核心/CSSCI/CSCD/SCI/EI 收录与复合/综合影响因子）。
    - 会话控制：`login`、`logout`。
    - 全文下载与体检：`download-papers`（支持 `pdf` / `caj` / `auto`）、`check-status`。
-2. **精准状态分类，零误报**
-   - 精准区分 `success`、`auth_required`（`.icon-notlogged` 未登录标记及 `fsso.cnki.net` / `login.cnki.net` / 高校 CARSI/SSO 认证跳转）、`captcha_blocked`（`#tcaptcha_transform_dy` 视口可见检测 + 可见验证文案）、`caj_only`（仅 CAJ 无 PDF）、`invalid_page`、`daily_limit_reached`；并对落地 PDF 做 `%PDF-` 文件头硬校验。
-   - 每次下载自动生成 `download_manifest.json` 结构化清单；若有失败项自动生成 `failed_urls.txt`，支持直接 `--file failed_urls.txt` 一键断点续下。
-   - 内置轻量本地日下载频次计数（默认仅在达 100 次时温和提醒，可选配置 `CNKI_DAILY_LIMIT` / `--daily-limit` 硬上限防止校园网出口触发知网风控）。
-3. **自动释放档案锁 & 可选 CDP 直连现有 Chrome**
-   - 默认模式：调用 `download-papers` 时自动先安全关闭检索浏览器释放 `~/.cnki-mcp/profiles/default` 档案锁，让下载器直接继承完整机构 Cookies。
+2. **精准状态分类与撞码整批即停**
+   - 精准区分 `success`、`auth_required`（`.icon-notlogged` 未登录标记及 `fsso.cnki.net` / `login.cnki.net` / 高校 CARSI/SSO 认证跳转）、`captcha_blocked`（`#tcaptcha_transform_dy` 视口可见检测 + 可见安全验证文案）、`rate_limited`（频控提示）、`permission_denied`（机构未订购/权限不足/付费跳转）、`no_download_button`（无对应下载按钮）、`caj_only`（仅 CAJ 无 PDF）、`download_failed`、`invalid_page`、`batch_limit_reached`、`daily_limit_reached`、`skipped_after_block`；并对落地 PDF 做 `%PDF-` 文件头硬校验。
+   - **撞码/频控/未登录整批即停**：遇到第一篇 `captcha_blocked`、`rate_limited` 或 `auth_required` 立即停止整批剩余下载，绝不继续请求后续篇目或切换多浏览器反复重试；默认关闭自动弹出桌面标签页（`open_in_desktop_on_block=false`）。
+   - **双重硬刹车 + 全局共享限速器**：默认单批硬上限 500 篇（`CNKI_BATCH_LIMIT` / `--batch-limit`）、单日硬上限 3000 次（`CNKI_DAILY_LIMIT` / `--daily-limit`，达 100 次软提醒），并修正上游限速器在进程内全局共享（默认 1 次/秒），避免超量触发账号风控。
+   - 每次下载自动生成 `download_manifest.json` 结构化清单；若有未完成项自动生成 `failed_urls.txt`，支持直接 `--file failed_urls.txt` 一键断点续下。
+3. **独立档案零冲突 & 可选 CDP 直连现有 Chrome**
+   - 默认使用独立档案目录 `~/.cnki-search-dl-mcp/profiles/default`，不与旧版 `cnki-mcp`（`~/.cnki-mcp`）争抢档案锁；`doctor --fix` / `check-status(fix=true)` 仅清理 `cnki-search-dl-mcp` 自身多余实例，**不会终止旧版 `cnki-mcp` 服务**。
+   - 调用 `download-papers` 时自动先安全关闭检索浏览器释放档案锁，让下载器直接继承完整机构 Cookies。
    - **可选 CDP 模式**：设置 `CNKI_CDP_URL=http://127.0.0.1:9222`（或传 `--cdp-url`），直接复用你日常已开启校园 VPN / 已登录知网的 Chrome 窗口，零锁冲突且退出时不会关闭你的浏览器。
-4. **多桌面浏览器自动回退（免下载 139 MB 内置 Chromium）**
-   - 自动探测本机已安装的 Microsoft Edge / Google Chrome / Playwright Chromium。
-   - 遇到知网安全验证或频控时自动按浏览器链分级切换重试；若仍受限，可自动调用本机日常桌面浏览器打开剩余链接供人工完成验证下载。
-5. **一键客户端注册 & 随附 `SKILL.md`**
-   - `cnki-search-dl-mcp setup --register-mcp` 自动识别并安全合并写入 Claude Desktop、Claude Code、Cursor、Windsurf、Antigravity、Gemini CLI、Cline、MiMoCode 等客户端配置（自动备份 `.bak`）。
-   - 仓库自带轻量 [`skill/SKILL.md`](skill/SKILL.md)，可复制到 `.claude/skills/cnki-research/` 或对应 AI 客户端技能目录，让 AI 按最佳实践串行检索、查刊、下载与处理验证码。
+4. **严格期刊查询与多浏览器启动回退**
+   - `check-journal-index` 仅在精确匹配时直接返回详情；非精确匹配时返回明确标注「非精确匹配」的候选列表，不猜测第一条；收录标签均附带年份口径（或明确标注「未标明年份」）。
+   - 自动探测本机已安装的 Microsoft Edge / Google Chrome / Playwright Chromium（免下载 139 MB 内置 Chromium），仅在当前引擎无法启动/连接时切换到下一个本地浏览器。
+5. **一键客户端注册（单条目去冲突）& 随附 `SKILL.md`**
+   - `cnki-search-dl-mcp setup --register-mcp` 自动识别并安全合并写入 Claude Desktop、Claude Code、Cursor、Windsurf、Antigravity、Gemini CLI、Cline、MiMoCode 等客户端配置（自动备份 `.bak`），并自动移除冲突的旧版 `cnki-mcp` / `cnki-dl` 条目，客户端中只保留一个知网入口。
+   - 仓库自带轻量 [`skill/SKILL.md`](skill/SKILL.md)，可复制到 `.claude/skills/cnki-research/` 或对应 AI 客户端技能目录，让 AI 按与代码完全一致的安全策略串行检索、查刊、下载与处理验证码。
 
 ---
 
@@ -97,7 +99,7 @@ cnki-search-dl-mcp setup --print-config
 cnki-search-dl-mcp login
 ```
 
-在弹出的浏览器窗口中完成一次知网机构登录，登录态会持久化保存在 `~/.cnki-mcp/profiles/default`，后续无需重复登录。
+在弹出的浏览器窗口中完成一次知网机构登录，登录态会持久化保存在 `~/.cnki-search-dl-mcp/profiles/default`，后续无需重复登录（独立于旧版 `~/.cnki-mcp`）。
 
 > **可选 CDP 直连模式**：如果你希望直接复用自己平时开着调试端口的 Chrome（如 `chrome.exe --remote-debugging-port=9222`），只需在环境变量中增加 `"CNKI_CDP_URL": "http://127.0.0.1:9222"` 或启动时传 `--cdp-url http://127.0.0.1:9222`，即可免登录独立档案直接复用现有会话。
 
@@ -141,15 +143,15 @@ cnki-search-dl-mcp serve --cdp-url http://127.0.0.1:9222
 # 2. 一次性机构登录
 cnki-search-dl-mcp login
 
-# 3. 命令行批量下载（大批量推荐，避免客户端超时）
-cnki-search-dl-mcp download --file urls.txt --out "./pdfs" --delay 4 --open-in-desktop
+# 3. 命令行批量下载（大批量推荐，避免客户端超时；默认撞码即停、不自动弹窗）
+cnki-search-dl-mcp download --file urls.txt --out "./pdfs" --delay 4
 
 # 支持 PDF / CAJ / auto（优先 PDF，无则回退 CAJ）、CDP 直连及断点续下
 cnki-search-dl-mcp download --file urls.txt --format auto --cdp-url http://127.0.0.1:9222
 cnki-search-dl-mcp download --file "./pdfs/failed_urls.txt" --out "./pdfs"
 
-# 可选单日硬上限（默认不限，仅达 100 次软提醒）
-cnki-search-dl-mcp download --file urls.txt --daily-limit 50
+# 自定义单批/单日硬上限（默认单批 500 篇、单日 3000 次、达 100 次软提醒）
+cnki-search-dl-mcp download --file urls.txt --batch-limit 50 --daily-limit 200
 
 # 查看本机探测到的 Playwright 与桌面浏览器
 cnki-search-dl-mcp download --list-browsers
@@ -165,23 +167,26 @@ cnki-search-dl-mcp doctor --fix
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `CNKI_MCP_HOME` | `~/.cnki-mcp` | 知网浏览器档案根目录 |
+| `CNKI_MCP_HOME` | `~/.cnki-search-dl-mcp` | 知网浏览器档案根目录（默认与旧版 `~/.cnki-mcp` 隔离） |
 | `CNKI_CDP_URL` | 未设置 | 可选：CDP 调试地址（如 `http://127.0.0.1:9222`），直连现有 Chrome 会话 |
 | `CNKI_BROWSER_CHANNEL` | `auto` | 检索首选浏览器通道（`auto` / `msedge` / `chrome` / `playwright`） |
 | `CNKI_DL_BROWSER` | `auto` | 下载首选浏览器通道（`auto` / `msedge` / `chrome` / `playwright` / `system`） |
 | `CNKI_DL_OUT` | `~/Downloads/知网文献` | 默认 PDF/CAJ 下载保存目录 |
+| `CNKI_BATCH_LIMIT` | `500` | 单批下载硬上限（到达后返回 `batch_limit_reached` 并停止） |
+| `CNKI_DAILY_LIMIT` | `3000` | 本地单日下载尝试硬上限（到达后返回 `daily_limit_reached` 并停止） |
 | `CNKI_DAILY_WARN` | `100` | 本地单日下载尝试软提醒阈值（仅提醒不拦截） |
-| `CNKI_DAILY_LIMIT` | 未设置 | 可选：本地单日下载尝试硬上限（达到后返回 `daily_limit_reached` 并中止） |
+| `CNKI_RATE_LIMIT_RPS` | `1.0` | 全局共享限速器每秒最大请求数（默认 1 次/秒） |
 | `PLAYWRIGHT_BROWSERS_PATH` | 自动探测 | Playwright Chromium 浏览器目录 |
 
 ---
 
 ## 常见问题排查
 
-- **检索连续超时**：运行 `cnki-search-dl-mcp doctor --fix` 清理重复服务实例或孤儿浏览器进程。
-- **下载提示未登录（`.icon-notlogged`）**：运行 `cnki-search-dl-mcp login` 完成机构登录，或通过 `CNKI_CDP_URL` 直连已登录的日常 Chrome。
+- **检索连续超时**：先运行只读 `cnki-search-dl-mcp doctor`（或 `check-status()`）查看诊断信息，确认后再运行 `cnki-search-dl-mcp doctor --fix` 清理重复的 `cnki-search-dl-mcp` 实例或孤儿浏览器（不会终止旧版 `cnki-mcp`）。
+- **下载提示未登录（`.icon-notlogged`）**：下载器会立即停止本批下载，请运行 `cnki-search-dl-mcp login` 完成机构登录，或通过 `CNKI_CDP_URL` 直连已登录的日常 Chrome，再用 `failed_urls.txt` 续下。
+- **下载提示权限不足（`permission_denied`）或无下载按钮（`no_download_button`）**：已与验证码区分，不按风控重试，请确认机构是否订购该库或文献是否开放全文。
 - **下载提示仅提供 CAJ 格式**：部分早期文献在知网无 PDF 按钮，传入 `--format caj` 或 `file_format="auto"` 即可下载 CAJ。
-- **命中腾讯滑块验证码**：默认开启 `open_in_desktop_on_block=true` 会自动交由桌面浏览器打开供人工完成拼图验证下载。
+- **命中腾讯滑块验证码或频控**：下载器默认**立即停止整批**且不自动弹出桌面标签页，请完成人工验证或等待频控恢复后用 `failed_urls.txt` 续下（如需手动打开受阻链接，可显式传 `--open-in-desktop` / `open_in_desktop_on_block=true`，最多打开 5 个标签页并带间隔）。
 - **仅放行知网官方域名**：下载器内置域名白名单校验，仅处理 `kns.cnki.net` / `*.cnki.net` 下的摘要页链接。
 
 ---

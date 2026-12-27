@@ -1,13 +1,23 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from cnki_search_dl_mcp import downloader as dl
-from cnki_search_dl_mcp.quota import check_and_record_attempt, get_today_usage, resolve_daily_limit
+from cnki_search_dl_mcp.quota import (
+    DEFAULT_BATCH_LIMIT,
+    DEFAULT_DAILY_LIMIT,
+    check_and_record_attempt,
+    get_global_rate_limiter,
+    get_today_usage,
+    install_upstream_rate_limiter,
+    resolve_batch_limit,
+    resolve_daily_limit,
+)
 
 
 def test_is_auth_redirect_url_classification():
@@ -18,25 +28,28 @@ def test_is_auth_redirect_url_classification():
     assert not dl.is_auth_redirect_url("https://kns.cnki.net/kcms2/article/abstract?v=abc123")
 
 
-def test_quota_soft_warning_and_optional_hard_limit(tmp_path: Path, monkeypatch):
+def test_quota_default_hard_limits_and_soft_warning(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("CNKI_MCP_HOME", str(tmp_path))
+    monkeypatch.delenv("CNKI_BATCH_LIMIT", raising=False)
     monkeypatch.delenv("CNKI_DAILY_LIMIT", raising=False)
     monkeypatch.delenv("CNKI_DAILY_WARN", raising=False)
 
-    d1 = check_and_record_attempt(cnki_home=tmp_path, warning_threshold=2)
-    assert d1.allowed and d1.used == 1 and not d1.warning_reached
+    assert resolve_batch_limit() == DEFAULT_BATCH_LIMIT == 500
+    assert resolve_daily_limit() == DEFAULT_DAILY_LIMIT == 3000
 
-    # Reaching soft warning threshold warns but still allows when no hard limit is set
-    d2 = check_and_record_attempt(cnki_home=tmp_path, warning_threshold=2)
-    assert d2.allowed and d2.used == 2 and d2.warning_reached
+    d1 = check_and_record_attempt(cnki_home=tmp_path, daily_limit=3, warning_threshold=2)
+    assert d1.allowed and d1.used == 1 and not d1.warning_reached and d1.remaining == 2
 
-    # Setting hard limit=2 blocks the 3rd attempt
-    d3 = check_and_record_attempt(cnki_home=tmp_path, daily_limit=2, warning_threshold=2)
-    assert not d3.allowed and d3.used == 2 and d3.remaining == 0
+    # Reaching soft warning threshold warns while still below daily hard limit
+    d2 = check_and_record_attempt(cnki_home=tmp_path, daily_limit=3, warning_threshold=2)
+    assert d2.allowed and d2.used == 2 and d2.warning_reached and d2.remaining == 1
 
-    # disable_limit=True allows while still recording
-    d4 = check_and_record_attempt(cnki_home=tmp_path, daily_limit=2, disable_limit=True)
-    assert d4.allowed and d4.used == 3
+    d3 = check_and_record_attempt(cnki_home=tmp_path, daily_limit=3, warning_threshold=2)
+    assert d3.allowed and d3.used == 3 and d3.remaining == 0
+
+    # Hitting daily hard limit stops immediately
+    d4 = check_and_record_attempt(cnki_home=tmp_path, daily_limit=3, warning_threshold=2)
+    assert not d4.allowed and d4.used == 3 and d4.remaining == 0
 
     _, count = get_today_usage(cnki_home=tmp_path)
     assert count == 3
@@ -44,7 +57,7 @@ def test_quota_soft_warning_and_optional_hard_limit(tmp_path: Path, monkeypatch)
     with pytest.raises(ValueError):
         resolve_daily_limit(0)
     with pytest.raises(ValueError):
-        resolve_daily_limit(-5)
+        resolve_batch_limit(-5)
 
 
 def test_manifest_and_failed_urls_lifecycle(tmp_path: Path):
@@ -86,7 +99,10 @@ def test_download_urls_on_page_stops_at_daily_limit(tmp_path: Path, monkeypatch)
     pdf1 = tmp_path / "one.pdf"
     pdf1.write_bytes(b"%PDF-1.7\none")
 
-    with patch("cnki_search_dl_mcp.downloader.download_one", return_value=pdf1) as mock_dl:
+    with (
+        patch("cnki_search_dl_mcp.downloader.acquire_rate_limit", return_value=0.0),
+        patch("cnki_search_dl_mcp.downloader.download_one", return_value=pdf1) as mock_dl,
+    ):
         recs = dl._download_urls_on_page(
             MagicMock(),
             "桌面 msedge",
@@ -99,3 +115,69 @@ def test_download_urls_on_page_stops_at_daily_limit(tmp_path: Path, monkeypatch)
 
     assert mock_dl.call_count == 1
     assert [r.status for r in recs] == ["success", "daily_limit_reached"]
+
+
+def test_batch_and_daily_hard_limits_stop_immediately_and_shared_rate_limiter(tmp_path: Path, monkeypatch):
+    """回归测试 2（到上限即停 + 全局共享限速器）：单批与单日默认硬上限到线即停，全局限速器跨实例真正限频。"""
+    monkeypatch.setenv("CNKI_MCP_HOME", str(tmp_path))
+    monkeypatch.delenv("CNKI_BATCH_LIMIT", raising=False)
+    monkeypatch.delenv("CNKI_DAILY_LIMIT", raising=False)
+
+    # 1) 默认硬上限校验：单批 500、单日 3000
+    assert resolve_batch_limit() == 500
+    assert resolve_daily_limit() == 3000
+
+    # 2) 单批硬上限到线即停
+    urls = [f"https://kns.cnki.net/kcms2/article/abstract?v=b{i}" for i in range(4)]
+    pdf = tmp_path / "ok.pdf"
+    pdf.write_bytes(b"%PDF-1.7\nok")
+
+    with (
+        patch("cnki_search_dl_mcp.downloader.acquire_rate_limit", return_value=0.0),
+        patch("cnki_search_dl_mcp.downloader.download_one", return_value=pdf) as mock_dl,
+    ):
+        recs = dl._download_urls_on_page(
+            MagicMock(),
+            "桌面 msedge",
+            urls,
+            tmp_path,
+            delay=0,
+            file_format="pdf",
+            batch_limit=2,
+            daily_limit=10,
+        )
+    assert mock_dl.call_count == 2
+    assert [r.status for r in recs] == [
+        "success",
+        "success",
+        "batch_limit_reached",
+        "batch_limit_reached",
+    ]
+
+    # 3) 全局限速器跨独立 RateLimiter 实例共享状态（修复上游每次新建 RateLimiter() 无效的问题）
+    install_upstream_rate_limiter()
+    from cnki_mcp.core import ratelimit as upstream_rl
+
+    limiter = get_global_rate_limiter()
+    now = [100.0]
+    slept: list[float] = []
+
+    def fake_clock() -> float:
+        return now[0]
+
+    def fake_sleep(sec: float) -> None:
+        slept.append(sec)
+        now[0] += sec
+
+    limiter.configure(requests_per_second=1.0, clock=fake_clock, sleeper=fake_sleep)
+    limiter.reset()
+    try:
+        # 模拟上游 @rate_limited 每次调用都新建一个 RateLimiter()
+        upstream_rl.RateLimiter().acquire()
+        now[0] += 0.2
+        upstream_rl.RateLimiter().acquire()
+        assert len(slept) == 1
+        assert slept[0] == pytest.approx(0.8, abs=1e-6)
+    finally:
+        limiter.configure(requests_per_second=1.0, clock=time.monotonic, sleeper=time.sleep)
+        limiter.reset()

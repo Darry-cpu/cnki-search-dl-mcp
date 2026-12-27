@@ -46,12 +46,14 @@ def create_unified_server(
         name="cnki-search-dl",
         instructions=(
             "Unified CNKI MCP server for academic literature search, metadata retrieval, "
-            "journal indexing/impact-factor queries (`check-journal-index`), multi-browser "
-            "PDF/CAJ downloading (`download-papers`), and environment diagnostics (`check-status`). "
-            "Call `login` once to open the persistent browser (or set `CNKI_CDP_URL` to attach "
-            "to an already-open Chrome session). `download-papers` automatically releases the "
-            "search browser lock before downloading and falls back across desktop Edge/Chrome "
-            "if risk control is triggered."
+            "journal indexing/impact-factor queries (`check-journal-index`, with strict exact-match "
+            "and year-qualified tags), PDF/CAJ downloading (`download-papers`), and read-only "
+            "environment diagnostics (`check-status`). Uses isolated profile `~/.cnki-search-dl-mcp` "
+            "by default so it does not conflict with legacy `cnki-mcp`. Call `login` once to open "
+            "the persistent browser (or set `CNKI_CDP_URL` to attach to an already-open Chrome). "
+            "`download-papers` enforces default hard limits (500/batch, 3000/day) and global rate "
+            "limiting, and stops the entire batch immediately upon hitting captcha, rate limit, "
+            "or unauthenticated state without multi-browser retries or auto-opening desktop tabs."
         ),
         host=host,
         port=port,

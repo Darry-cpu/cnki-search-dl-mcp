@@ -22,6 +22,7 @@ from playwright.sync_api import Page, sync_playwright
 
 from .downloader import detect_desktop_browsers, ensure_browser_path
 from .paths import ensure_cnki_default_profile, get_cnki_home, sync_upstream_cnki_config
+from .quota import install_upstream_rate_limiter
 
 
 def choose_default_browser_channel(
@@ -143,6 +144,7 @@ class DesktopAwareRuntime(Runtime):
     ) -> None:
         self._cdp_url = (cdp_url or os.environ.get("CNKI_CDP_URL") or "").strip() or None
         self._owns_context = True
+        install_upstream_rate_limiter()
         if self._cdp_url:
             sync_upstream_cnki_config()
         else:
