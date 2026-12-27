@@ -238,3 +238,73 @@ def test_ensure_browser_path_returns_none_on_revision_mismatch(tmp_path: Path, m
         patch("cnki_search_dl_mcp.downloader._browser_dir_candidates", return_value=[tmp_path]),
     ):
         assert dl.ensure_browser_path() == tmp_path
+
+
+def test_unified_visual_viewport_and_opacity_visibility_checks():
+    """回归测试（T1/T2/T3）：腾讯滑块与验证文案统一使用视口相交+祖先 opacity 判据，绝不再用未判视口的 is_visible()。"""
+    from unittest.mock import MagicMock
+
+    assert "安全验证" not in dl.VISIBLE_CAPTCHA_MARKERS
+    assert "opacity" in dl._JS_IS_VISUALLY_ON_SCREEN
+    assert "r.bottom <= 0" in dl._JS_IS_VISUALLY_ON_SCREEN
+    assert "r.top < -5000" in dl._JS_IS_VISUALLY_ON_SCREEN
+
+    page = MagicMock()
+    page.evaluate.return_value = False
+    assert dl.has_visible_tencent_captcha(page) is False
+    assert dl.has_visible_captcha_text(page) is False
+    assert dl.has_visible_verification_text(page) is False
+    # 确认文本检测改走 page.evaluate 统一视口/opacity 判据，不再调用 locator.is_visible()
+    page.get_by_text.assert_not_called()
+    scripts = [call.args[0] for call in page.evaluate.call_args_list]
+    assert all("isVisuallyOnScreen" in s for s in scripts)
+
+
+def test_diagnose_playwright_browsers_detects_cache_revision_mismatch(tmp_path: Path, monkeypatch):
+    """回归测试（T11/T16）：准确检出多缓存 Playwright 修订号错位。"""
+    cache_default = tmp_path / "default_cache"
+    cache_d = tmp_path / "d_cache"
+    (cache_default / "chromium-1259").mkdir(parents=True)
+    (cache_d / "chromium-1248").mkdir(parents=True)
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(cache_default))
+
+    with (
+        patch("cnki_search_dl_mcp.downloader._expected_chromium_revision", return_value="1248"),
+        patch("cnki_search_dl_mcp.downloader._browser_dir_candidates", return_value=[cache_default, cache_d]),
+    ):
+        diag = dl.diagnose_playwright_browsers()
+        assert diag["expected_revision"] == "1248"
+        assert diag["matched_dir"] == cache_d
+        assert any(p == cache_default and "chromium-1259" in revs for p, revs in diag["mismatched_caches"])
+
+
+def test_incremental_manifest_tracks_running_then_completed(tmp_path: Path, monkeypatch):
+    """回归测试（T6）：批量下载期间逐篇实时写入 state=running 清单，结束后切为 state=completed。"""
+    import json
+    from unittest.mock import MagicMock
+
+    monkeypatch.setenv("CNKI_MCP_HOME", str(tmp_path))
+    u1 = "https://kns.cnki.net/kcms2/article/abstract?v=inc1"
+    u2 = "https://kns.cnki.net/kcms2/article/abstract?v=inc2"
+    pdf = tmp_path / "inc.pdf"
+    pdf.write_bytes(b"%PDF-1.7\ninc")
+    seen_states: list[tuple[str, int]] = []
+
+    def fake_dl(page, url, out_d, *, file_format="pdf"):
+        mf = json.loads((out_d / "download_manifest.json").read_text(encoding="utf-8"))
+        seen_states.append((mf["state"], mf["summary"]["processed"]))
+        return pdf
+
+    with (
+        patch("cnki_search_dl_mcp.downloader.acquire_rate_limit", return_value=0.0),
+        patch("cnki_search_dl_mcp.downloader.download_one", side_effect=fake_dl),
+    ):
+        recs = dl._download_urls_on_page(
+            MagicMock(), "桌面 msedge", [u1, u2], tmp_path, delay=0, file_format="pdf"
+        )
+
+    assert seen_states == [("running", 0), ("running", 1)]
+    assert len(recs) == 2
+    dl.write_download_manifest(tmp_path, recs, file_format="pdf", browser_chain=["桌面 msedge"], state="completed")
+    final_mf = json.loads((tmp_path / "download_manifest.json").read_text(encoding="utf-8"))
+    assert final_mf["state"] == "completed" and final_mf["summary"]["succeeded"] == 2

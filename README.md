@@ -182,11 +182,13 @@ cnki-search-dl-mcp doctor --fix
 
 ## 常见问题排查
 
-- **检索连续超时**：先运行只读 `cnki-search-dl-mcp doctor`（或 `check-status()`）查看诊断信息，确认后再运行 `cnki-search-dl-mcp doctor --fix` 清理重复的 `cnki-search-dl-mcp` 实例或孤儿浏览器（不会终止旧版 `cnki-mcp`）。
-- **下载提示未登录（`.icon-notlogged`）**：下载器会立即停止本批下载，请运行 `cnki-search-dl-mcp login` 完成机构登录，或通过 `CNKI_CDP_URL` 直连已登录的日常 Chrome，再用 `failed_urls.txt` 续下。
-- **下载提示权限不足（`permission_denied`）或无下载按钮（`no_download_button`）**：已与验证码区分，不按风控重试，请确认机构是否订购该库或文献是否开放全文。
-- **下载提示仅提供 CAJ 格式**：部分早期文献在知网无 PDF 按钮，传入 `--format caj` 或 `file_format="auto"` 即可下载 CAJ。
-- **命中腾讯滑块验证码或频控**：下载器默认**立即停止整批**且不自动弹出桌面标签页，请完成人工验证或等待频控恢复后用 `failed_urls.txt` 续下（如需手动打开受阻链接，可显式传 `--open-in-desktop` / `open_in_desktop_on_block=true`，最多打开 5 个标签页并带间隔）。
+- **客户端返回 `-32001` 超时 ≠ 下载失败**：多数 MCP 客户端单次调用约 30 秒超时，但下载器后台会继续执行并逐篇实时更新目标目录的 `download_manifest.json`（`state: "running"` / `"completed"`）。多篇下载推荐传 `background=true` 或改用命令行；遇超时请先查清单与目录，切勿反复重发整批。
+- **档案锁被占用**：新版已改为启动前即时检测并明确报错（不再静默卡满 30 秒超时）；请先运行只读 `cnki-search-dl-mcp doctor` 排查并确认后再清理。
+- **Playwright 缓存版本错位**：若本机存在多份 `ms-playwright` 缓存（如默认路径只有 `chromium-1259` 而当前包需要 `chromium-1248` 在 `D:\ms-playwright`），`doctor` 会直接指出错位路径——设 `PLAYWRIGHT_BROWSERS_PATH` 指向匹配缓存或直接复用桌面 Edge/Chrome 即可，无需盲目按 Playwright 提示重下 139 MB 内核。
+- **验证码真/假区分**：`#tcaptcha_transform_dy` 与验证文案均已统一使用**视口相交 + 祖先 `opacity > 0.01`** 判定，排除知网预加载在 `y≈-1000000, opacity:0` 的隐藏滑块模板。
+- **`advanced-search` 字段语义**：`subject`（`SU=` 主题）覆盖篇名+关键词+摘要，`keywords`（`KY=`）仅匹配作者关键词；严禁在单个中文检索字段中用空格拼接多词（会静默召回无关高被引文献，服务端现已直接拦截报错）。
+- **检索链接时效**：知网 `v=` 摘要页 URL 具有时效性（约 10–30 分钟），拿到 URL 后建议尽快下载；本地搜索缓存已延长至 1 小时。
+- **无头模式（可选）**：默认有界面运行以降低知网风控触发率；如需无头模式可传 `--headless` / `headless=true` 或设 `CNKI_DL_HEADLESS=1`。
 - **仅放行知网官方域名**：下载器内置域名白名单校验，仅处理 `kns.cnki.net` / `*.cnki.net` 下的摘要页链接。
 
 ---

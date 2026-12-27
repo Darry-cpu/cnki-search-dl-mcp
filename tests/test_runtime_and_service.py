@@ -293,3 +293,67 @@ def test_preflight_fix_never_kills_legacy_cnki_mcp_or_its_browser(tmp_path: Path
     assert 1001 in info_shared["legacy_servers"]
     assert 1001 not in info_shared["mcp_dup"]
     assert 1002 not in info_shared["orphans"]
+
+
+def test_advanced_search_blocks_cjk_space_concatenation(tmp_path: Path, monkeypatch):
+    """回归测试（T5）：advanced-search 拦截中文多词空格拼接，防止静默召回无关高被引文献。"""
+    import pytest
+
+    monkeypatch.setenv("CNKI_MCP_HOME", str(tmp_path))
+    worker = MagicMock()
+    service = UnifiedCnkiService(worker=worker)
+
+    with pytest.raises(ValueError, match="静默召回无关"):
+        service.advanced_search(keywords="旅游合同解除 必要费用 退还 举证")
+    with pytest.raises(ValueError, match="静默召回无关"):
+        service.advanced_search(subject="行政犯 轻罪治理")
+    worker.call.assert_not_called()
+
+    # 单个中文词与英文多词短语应正常放行
+    worker.call.return_value = []
+    assert service.advanced_search(subject="旅游合同解除", abstract="必要费用") == []
+    assert service.advanced_search(subject="machine learning") == []
+    assert worker.call.call_count == 2
+
+
+def test_runtime_start_fails_fast_when_profile_lock_held(tmp_path: Path, monkeypatch):
+    """回归测试（T9）：档案锁被占用时立即报错指明锁占用，不再卡满 30 秒变成超时。"""
+    import pytest
+    from cnki_mcp.core.exceptions import CnkiMcpError
+
+    monkeypatch.setenv("CNKI_MCP_HOME", str(tmp_path))
+    monkeypatch.delenv("CNKI_CDP_URL", raising=False)
+    rt = DesktopAwareRuntime()
+
+    with (
+        patch("cnki_search_dl_mcp.runtime.is_profile_in_use", return_value=True),
+        patch("cnki_search_dl_mcp.runtime.sync_playwright") as mock_sp,
+    ):
+        with pytest.raises(CnkiMcpError, match="档案锁被占用"):
+            rt.start()
+        mock_sp.assert_not_called()
+
+
+def test_download_papers_background_and_headless_options(tmp_path: Path, monkeypatch):
+    """回归测试（T6/T8）：支持 background=True 秒级返回防 30s 超时，以及可选 headless=True。"""
+    monkeypatch.setenv("CNKI_MCP_HOME", str(tmp_path))
+    worker = MagicMock()
+    worker.is_running = False
+    worker.current_profile = "default"
+    service = UnifiedCnkiService(worker=worker)
+
+    fake_bg = MagicMock(pid=42424)
+    out_dir = tmp_path / "bg_out"
+    with patch("cnki_search_dl_mcp.service.subprocess.Popen", return_value=fake_bg) as mock_popen:
+        res = service.download_papers(
+            ["https://kns.cnki.net/kcms2/article/abstract?v=bg1"],
+            out_dir=str(out_dir),
+            headless=True,
+            background=True,
+        )
+
+    assert "PID=42424" in res
+    assert "download_manifest.json" in res
+    cmd = mock_popen.call_args[0][0]
+    assert "--headless" in cmd
+    assert (out_dir / ".cnki_bg_urls.txt").is_file()

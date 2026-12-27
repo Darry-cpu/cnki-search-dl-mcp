@@ -2,6 +2,24 @@
 
 All notable changes to `cnki-search-dl-mcp` are documented in this file.
 
+## [0.4.1] - 2026-12-27
+
+### Fixed
+- **Unified visual viewport + ancestor opacity check for captcha & risk detection (T1–T4)**:
+  - Replaced Playwright `locator.is_visible()` (which ignores off-screen positioning and `opacity: 0`) with a single browser-side `_JS_IS_VISUALLY_ON_SCREEN` helper shared by `has_visible_tencent_captcha`, `has_visible_captcha_text`, `has_visible_rate_limit_text`, and `has_visible_permission_denied`.
+  - Requires strict viewport intersection (`r.bottom > 0`, `r.top < vh`, excluding off-screen `top < -5000`) and non-zero computed opacity (`> 0.01`) across the element and all ancestors, eliminating false-positive `captcha_blocked` aborts caused by CNKI's preloaded off-screen slider template (`y ≈ -999985, opacity: 0`).
+  - Removed overly broad bare `"安全验证"` from `VISIBLE_CAPTCHA_MARKERS`.
+- **Guard `advanced-search` against Chinese multi-word space concatenation (T5, T17)**:
+  - Overrode `UnifiedCnkiService.advanced_search()` to raise a clear `ValueError` when `subject` or `keywords` contains space-separated Chinese terms (which CNKI silently turns into irrelevant high-cited recall), and clarified `subject` (`SU=`) vs `keywords` (`KY=`) semantics in the MCP tool docstring and `skill/SKILL.md`.
+- **Live incremental manifest & background download mode for 30s MCP client timeouts (T6, T14)**:
+  - `write_download_manifest()` now atomically writes `state: "running"` (with `pid`, `started_at`, `updated_at`, `summary.processed`) at batch start and after every article, switching to `state: "completed"` on exit.
+  - Added `background: bool = False` to `download-papers` so multi-paper batches can launch in background and return immediately (<1s) with `PID`, live `download_manifest.json`, and `download_run.log`.
+- **Search cache TTL, optional headless mode, fail-fast lock check & multi-cache Playwright diagnosis (T7–T12, T15–T16)**:
+  - Extended local `SearchResultCache` TTL from 10 minutes to 1 hour (`3600s`) and documented CNKI's `v=` token freshness window.
+  - Added optional `--headless` / `CNKI_DL_HEADLESS=1` / `headless: bool = False` (no longer hardcoded `False`).
+  - Added fail-fast `is_profile_in_use()` check in `DesktopAwareRuntime.start()` so profile lock contention reports an explicit error instead of hanging 30s into `-32001`.
+  - Added `diagnose_playwright_browsers()` in `downloader.py` + `preflight.py` to report multi-cache Chromium revision mismatches and read-only legacy `cnki-dl` (`server.py`) instances.
+
 ## [0.4.0] - 2026-12-27
 
 ### Changed & Fixed

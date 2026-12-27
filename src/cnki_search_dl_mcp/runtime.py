@@ -1,4 +1,4 @@
-"""Browser runtime helpers: multi-browser desktop fallback, optional CDP attach, and window restore.
+"""Browser runtime helpers: multi-browser desktop fallback, optional CDP attach, fail-fast lock check, and window restore.
 
 Applies all stability improvements cleanly at runtime without mutating installed
 `cnki-mcp` site-packages files on disk:
@@ -6,8 +6,10 @@ Applies all stability improvements cleanly at runtime without mutating installed
 2. Supports desktop Edge / Chrome channel fallback via `CNKI_BROWSER_CHANNEL`;
 3. Supports optional `CNKI_CDP_URL` (e.g. `http://127.0.0.1:9222`) to attach directly
    to the user's already-running Chrome debugging session without closing it on exit;
-4. Recovers cleanly if the user closes a tab (`get_page`) or window (`close`);
-5. Restores and focuses the browser window on Windows across Chrome for Testing, Edge, and Chrome.
+4. Fails fast with an explicit lock-held message if the profile lockfile is already in use,
+   instead of hanging into an opaque 30-second client timeout;
+5. Recovers cleanly if the user closes a tab (`get_page`) or window (`close`);
+6. Restores and focuses the browser window on Windows across Chrome for Testing, Edge, and Chrome.
 """
 from __future__ import annotations
 
@@ -21,7 +23,12 @@ from cnki_mcp.core.runtime import Runtime
 from playwright.sync_api import Page, sync_playwright
 
 from .downloader import detect_desktop_browsers, ensure_browser_path
-from .paths import ensure_cnki_default_profile, get_cnki_home, sync_upstream_cnki_config
+from .paths import (
+    ensure_cnki_default_profile,
+    get_cnki_home,
+    is_profile_in_use,
+    sync_upstream_cnki_config,
+)
 from .quota import install_upstream_rate_limiter
 
 
@@ -134,7 +141,7 @@ def restore_browser_window() -> None:
 
 
 class DesktopAwareRuntime(Runtime):
-    """Runtime subclass with desktop Edge/Chrome fallback, optional CDP attach, and safe lifecycle."""
+    """Runtime subclass with desktop Edge/Chrome fallback, optional CDP attach, and fail-fast lock check."""
 
     def __init__(
         self,
@@ -156,6 +163,12 @@ class DesktopAwareRuntime(Runtime):
         # Ensure any previous partially-open resources are released before (re)starting.
         if self._playwright is not None or self._context is not None:
             self.close()
+
+        if not self._cdp_url and is_profile_in_use(self._profile_path):
+            raise CnkiMcpError(
+                f"知网浏览器档案锁被占用（{self._profile_path}），可能存在重复服务实例、孤儿浏览器或正在运行的下载器。"
+                "请先运行 check-status() 或 `cnki-search-dl-mcp doctor` 排查，确认后再清理，切勿反复重载。"
+            )
 
         try:
             self._playwright = sync_playwright().start()

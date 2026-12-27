@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -15,12 +16,26 @@ from cnki_mcp.server.tool_registry import McpToolService
 
 from .downloader import ensure_browser_path, is_valid_cnki_url
 from .journal_index import query_journal_index_on_page
-from .paths import ensure_cnki_default_profile, sync_upstream_cnki_config
+from .paths import ensure_cnki_default_profile, get_default_out_dir, sync_upstream_cnki_config
 from .preflight import run_diagnostics
 from .quota import acquire_rate_limit, install_upstream_rate_limiter
 from .runtime import DesktopAwareRuntime, restore_browser_window
 
 DOWNLOAD_TIMEOUT_SECONDS = 3600
+SEARCH_CACHE_TTL_SECONDS = 3600.0
+_CJK_MULTIWORD_SPACE_RE = re.compile(r"[\u4e00-\u9fff]\s+[\u4e00-\u9fff]")
+
+
+def _validate_advanced_search_field(field_name: str, value: str | None) -> None:
+    """Reject space-joined multi-word Chinese queries that cause CNKI to silently recall irrelevant papers."""
+    if not value:
+        return
+    if _CJK_MULTIWORD_SPACE_RE.search(value.strip()):
+        raise ValueError(
+            f"参数 {field_name}={value!r} 中包含以空格拼接的多个中文词。"
+            "知网专业检索会将其拼成字面短语导致静默召回无关高被引文献而不报错！"
+            "请拆分到不同字段（如 subject='旅游合同解除', abstract='必要费用'）或改用 easy-search。"
+        )
 
 
 class UnifiedCnkiService(McpToolService):
@@ -42,7 +57,12 @@ class UnifiedCnkiService(McpToolService):
             if worker is not None
             else BrowserWorker(runtime_factory=DesktopAwareRuntime)
         )
-        super().__init__(worker=resolved_worker, cache=cache)
+        resolved_cache = (
+            cache
+            if cache is not None
+            else SearchResultCache(ttl_seconds=SEARCH_CACHE_TTL_SECONDS)
+        )
+        super().__init__(worker=resolved_worker, cache=resolved_cache)
 
     def start_network(self) -> None:
         """Start the shared browser for HTTP/SSE transports without headless ensure_login deadlock."""
@@ -77,6 +97,52 @@ class UnifiedCnkiService(McpToolService):
         self.worker.call(lambda page: page.bring_to_front())
         restore_browser_window()
         return {"success": True, "profile": resolved_profile}
+
+    def advanced_search(
+        self,
+        title: str | None = None,
+        author: str | None = None,
+        year_from: int | None = None,
+        year_to: int | None = None,
+        journal: str | None = None,
+        keywords: str | None = None,
+        subject: str | None = None,
+        abstract: str | None = None,
+        institution: str | None = None,
+        fund: str | None = None,
+        doi: str | None = None,
+        document_type: str | None = None,
+        source_types: list[str] | None = None,
+        sort_by: str | None = None,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """知网结构化专业检索（严格区分 subject 与 keywords 语义，拦截中文多词空格拼接防静默失真）。
+
+        重要字段语义说明：
+        - `subject`（SU=主题：覆盖篇名+关键词+摘要）：**法学与社科主题检索默认首选**。
+        - `keywords`（KY=作者标引关键词）：极窄口径，切勿替代 `subject`；误用或填入多词空格拼接会静默召回无关高被引文献。
+        - 严禁在同一个中文检索字段（`subject` / `keywords`）中用空格拼接多个词；多概念请拆分到不同字段（如 `subject` + `abstract` / `title`）或改用 `easy-search`。
+        - 检索返回的知网 `v=` 链接具有时效性（通常约 10–30 分钟），拿到 URL 后建议尽快下载。
+        """
+        _validate_advanced_search_field("subject", subject)
+        _validate_advanced_search_field("keywords", keywords)
+        return super().advanced_search(
+            title=title,
+            author=author,
+            year_from=year_from,
+            year_to=year_to,
+            journal=journal,
+            keywords=keywords,
+            subject=subject,
+            abstract=abstract,
+            institution=institution,
+            fund=fund,
+            doi=doi,
+            document_type=document_type,
+            source_types=source_types,
+            sort_by=sort_by,
+            limit=limit,
+        )
 
     def list_journal(
         self,
@@ -115,9 +181,11 @@ class UnifiedCnkiService(McpToolService):
         batch_limit: int | None = None,
         daily_limit: int | None = None,
         open_in_desktop_on_block: bool = False,
+        headless: bool = False,
+        background: bool = False,
         auto_release_lock: bool = True,
     ) -> str:
-        """Download CNKI article PDF/CAJ files with stop-on-first-block safety, hard limits, and manifest resume.
+        """Download CNKI article PDF/CAJ files with stop-on-first-block safety, hard limits, and live manifest tracking.
 
         Args:
             urls: List of official CNKI article abstract URLs (kns.cnki.net / *.cnki.net).
@@ -129,6 +197,8 @@ class UnifiedCnkiService(McpToolService):
             batch_limit: Single-batch hard limit (default 500; also via CNKI_BATCH_LIMIT).
             daily_limit: Local daily attempt hard limit (default 3000; also via CNKI_DAILY_LIMIT; soft warn at 100).
             open_in_desktop_on_block: Explicitly open blocked URLs in desktop browser (default False; capped at 5 tabs).
+            headless: Run browser headless (default False; headless may trigger CNKI captcha more easily).
+            background: Spawn downloader in background and return immediately (<1s) with manifest/log paths to avoid 30s MCP client timeouts on multi-paper batches.
             auto_release_lock: Automatically close the active search browser before downloading (ignored in CDP mode).
         """
         if not urls:
@@ -231,6 +301,8 @@ class UnifiedCnkiService(McpToolService):
                 cmd += ["--daily-limit", str(daily_limit)]
             if open_in_desktop_on_block:
                 cmd += ["--open-in-desktop"]
+            if headless:
+                cmd += ["--headless"]
 
             env = os.environ.copy()
             browser_dir = ensure_browser_path()
@@ -238,6 +310,34 @@ class UnifiedCnkiService(McpToolService):
                 env["PLAYWRIGHT_BROWSERS_PATH"] = str(browser_dir)
             env.setdefault("PYTHONIOENCODING", "utf-8")
             env.setdefault("PYTHONUTF8", "1")
+
+            if background:
+                resolved_out = Path(out_dir) if out_dir else get_default_out_dir()
+                resolved_out.mkdir(parents=True, exist_ok=True)
+                bg_urls = resolved_out / ".cnki_bg_urls.txt"
+                bg_log = resolved_out / "download_run.log"
+                bg_urls.write_text("\n".join(valid_urls) + "\n", encoding="utf-8")
+                bg_cmd = list(cmd)
+                bg_cmd[bg_cmd.index("--file") + 1] = str(bg_urls)
+                with bg_log.open("w", encoding="utf-8", errors="replace") as log_handle:
+                    bg_proc = subprocess.Popen(
+                        bg_cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=log_handle,
+                        stderr=subprocess.STDOUT,
+                        env=env,
+                        start_new_session=(sys.platform != "win32"),
+                    )
+                rejected_note = (
+                    f"[已跳过 {len(rejected_urls)} 个非知网官方摘要页链接]\n" if rejected_urls else ""
+                )
+                return (
+                    f"{released_note}{rejected_note}"
+                    f"已转入后台启动下载（PID={bg_proc.pid}，共 {len(valid_urls)} 篇），避免 MCP 客户端 30 秒超时。\n"
+                    f"实时进度清单：{resolved_out / 'download_manifest.json'}（state='running' 表示进行中，'completed' 表示已结束）\n"
+                    f"运行日志：{bg_log}\n"
+                    "请稍后检查该目录与 download_manifest.json，切勿在运行期间重复提交同一批次。"
+                )
 
             try:
                 with tmp_log_path.open("w", encoding="utf-8", errors="replace") as log_handle:
@@ -252,7 +352,7 @@ class UnifiedCnkiService(McpToolService):
             except subprocess.TimeoutExpired:
                 return (
                     f"{released_note}下载超时（超过 {DOWNLOAD_TIMEOUT_SECONDS} 秒），"
-                    "请减少单批数量或改用命令行 `cnki-search-dl-mcp download --file urls.txt`。"
+                    "请减少单批数量、传 background=True 或改用命令行 `cnki-search-dl-mcp download --file urls.txt`。"
                 )
 
             report = tmp_log_path.read_text(encoding="utf-8", errors="replace").strip()

@@ -13,7 +13,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from .downloader import detect_desktop_browsers, ensure_browser_path
+from .downloader import detect_desktop_browsers, diagnose_playwright_browsers, ensure_browser_path
 from .paths import get_cnki_home, get_profile_dir, is_profile_in_use
 from .quota import (
     get_today_usage,
@@ -195,9 +195,16 @@ def classify_processes(
         if current_pid is None or current_pid not in d["members"]
     ]
 
+    legacy_dl_servers = sorted(
+        pid
+        for pid, p in by_pid.items()
+        if "server.py" in cmd(p) and ("cnki-downloader" in cmd(p) or "cnki_downloader" in cmd(p))
+    )
+
     return {
         "servers": sorted(servers),
         "legacy_servers": sorted(legacy_servers),
+        "legacy_dl_servers": legacy_dl_servers,
         "drivers": sorted(drivers),
         "chrome_main": sorted(chrome_main),
         "live_chrome": sorted(live_chrome),
@@ -294,6 +301,10 @@ def run_diagnostics(
             f"  ℹ 检测到旧版 cnki-mcp 进程 {info['legacy_servers']}（--fix 不会终止旧版服务；"
             "建议在 AI 客户端配置中仅保留 cnki-search-dl 一条）"
         )
+    if info["legacy_dl_servers"]:
+        lines.append(
+            f"  ℹ 检测到旧版 cnki-dl (server.py) 进程 {info['legacy_dl_servers']}（--fix 不会终止旧版下载服务）"
+        )
 
     lines.append("== 3. 孤儿浏览器 ==")
     if not info["orphans"]:
@@ -304,8 +315,16 @@ def run_diagnostics(
 
     lines.append("== 4. 可用浏览器通道 ==")
     has_desk_chromium = ("msedge" in desktop_b) or ("chrome" in desktop_b)
+    pw_diag = diagnose_playwright_browsers()
     if pw_dir:
         lines.append(f"  ✓ Playwright 内置：{pw_dir}")
+    elif pw_diag.get("mismatched_caches"):
+        exp = pw_diag.get("expected_revision") or "未知"
+        mis_desc = "; ".join(f"{p} 仅有 {', '.join(revs)}" for p, revs in pw_diag["mismatched_caches"])
+        lines.append(
+            f"  ⚠ Playwright 缓存版本错位：当前包期望 chromium-{exp}，但 {mis_desc}；"
+            "无需按 Playwright 提示重装内核，可直接设 PLAYWRIGHT_BROWSERS_PATH 指向匹配缓存或直接复用桌面 Edge/Chrome"
+        )
     if desktop_b:
         lines.append(f"  ✓ 桌面现有浏览器：{', '.join(desktop_b)}")
     if not pw_dir and not has_desk_chromium and not cdp_url:
